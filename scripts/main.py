@@ -4,6 +4,7 @@ import os
 import sys
 import time
 import json
+import shutil
 import logging
 import tempfile
 import subprocess
@@ -14,13 +15,16 @@ from typing import List, Tuple, Optional
 
 import requests
 from seleniumbase import SB
-from seleniumbase.common.exceptions import TimeoutException
 
 # ====================== 配置 ======================
 LOGIN_URL = "https://wispbyte.com/client"
 DASHBOARD_URL = "https://wispbyte.com/client/dashboard"
 CONSOLE_URL_TEMPLATE = "https://wispbyte.com/client/servers/{identifier}/console"
 REWARD_VIDEO_URL = "https://wispbyte.com/client/reward-video"
+
+MAX_LOGIN_ATTEMPTS = 3
+POLL_TIMEOUT_SECONDS = 150
+POLL_INTERVAL_SECONDS = 3
 
 WORKSPACE = os.environ.get("GITHUB_WORKSPACE", str(Path.cwd()))
 OUTPUT_DIR = Path(WORKSPACE) / "output/screenshots"
@@ -76,10 +80,92 @@ def is_ad_or_reward_url(url: str) -> bool:
 
 def is_console_url(url: str, identifier: str) -> bool:
     """判断当前 URL 的主路径是否真正回到了控制台页面（忽略 ?return= 参数）"""
-    if not url:
+    if not url or not identifier:
         return False
     path = urlparse(url).path
     return f"/servers/{identifier}/console" in path
+
+
+def _can_use_xvfb() -> bool:
+    """检测当前 Linux 环境是否具备 Xvfb + PyAutoGUI/Tkinter GUI 点击条件"""
+    if sys.platform != "linux":
+        return False
+    if not shutil.which("Xvfb"):
+        return False
+    try:
+        import tkinter  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def ensure_driver_connected(sb) -> bool:
+    """确保 UC + Xvfb 模式下 chromedriver 处于连接存活状态，防止 Connection refused"""
+    try:
+        if hasattr(sb, "is_connected") and not sb.is_connected():
+            sb.connect()
+    except Exception:
+        pass
+
+    try:
+        _ = sb.driver.current_url
+        return True
+    except Exception:
+        for reconnect_fn in (
+            getattr(sb, "connect", None),
+            getattr(sb.driver, "connect", None),
+        ):
+            if callable(reconnect_fn):
+                try:
+                    reconnect_fn()
+                    _ = sb.driver.current_url
+                    return True
+                except Exception:
+                    continue
+        return False
+
+
+def safe_get_current_url(sb) -> str:
+    """安全获取当前 URL（自动处理 UC 断连）"""
+    ensure_driver_connected(sb)
+    try:
+        return sb.get_current_url()
+    except Exception:
+        ensure_driver_connected(sb)
+        try:
+            return sb.driver.current_url
+        except Exception:
+            return ""
+
+
+def safe_open(sb, url: str, reconnect_time: float = 2.5):
+    """
+    在 UC + Xvfb 模式下安全导航到目标 URL，并强制重连 chromedriver。
+    替代会导致 chromedriver 断连不重连的 sb.get(url)。
+    """
+    try:
+        sb.uc_open_with_reconnect(url, reconnect_time=reconnect_time)
+    except Exception as e:
+        log(f"uc_open_with_reconnect 异常 ({e})，尝试重连后常规打开...", "WARN")
+        ensure_driver_connected(sb)
+        try:
+            sb.driver.get(url)
+            time.sleep(reconnect_time)
+        except Exception as e2:
+            log(f"常规打开 URL 异常: {e2}", "WARN")
+    ensure_driver_connected(sb)
+
+
+def get_current_ip(timeout: int = 4) -> str:
+    """快速获取当前出口公网 IP"""
+    for api in ("https://api.ipify.org", "https://icanhazip.com", "https://ifconfig.me/ip"):
+        try:
+            resp = requests.get(api, timeout=timeout)
+            if resp.status_code == 200 and resp.text.strip():
+                return resp.text.strip()
+        except Exception:
+            continue
+    return ""
 
 
 def send_tg_photo(token: str, chat_id: str, photo_path: str, caption: str):
@@ -95,7 +181,7 @@ def send_tg_photo(token: str, chat_id: str, photo_path: str, caption: str):
                 url,
                 data={"chat_id": chat_id, "caption": caption},
                 files={"photo": f},
-                timeout=30
+                timeout=25
             )
         resp.raise_for_status()
         log("Telegram 图片通知发送成功")
@@ -103,8 +189,8 @@ def send_tg_photo(token: str, chat_id: str, photo_path: str, caption: str):
         log(f"Telegram 通知异常: {e}", "ERROR")
 
 
-def _safe_warp_cmd(args: List[str], timeout: int = 12) -> bool:
-    """带严格超时与非交互输入保护的 warp-cli 调用，防止进程卡死"""
+def _safe_warp_cmd(args: List[str], timeout: int = 10) -> bool:
+    """带超时与非交互保护的 warp-cli 调用"""
     try:
         res = subprocess.run(
             ["sudo", "warp-cli", "--accept-tos"] + args,
@@ -123,47 +209,62 @@ def _safe_warp_cmd(args: List[str], timeout: int = 12) -> bool:
         return False
 
 
-def restart_warp():
-    log("正在重启 WARP 以更换 IP...")
-    try:
-        old_ip = requests.get("https://api.ipify.org", timeout=6).text.strip()
-        log(f"当前 IP: {old_ip}")
-    except Exception:
-        old_ip = "未知"
+def restart_warp(avoid_ip: str = "") -> bool:
+    """快速重置并连接 WARP，一旦网络连通且脱离机房原生 IP 立即放行"""
+    log("正在连接/重置 WARP 以更换出口 IP...")
+    old_ip = get_current_ip(timeout=3) or "未知"
+    log(f"当前 IP: {old_ip}")
 
-    _safe_warp_cmd(["disconnect"], timeout=10)
-    time.sleep(2)
+    _safe_warp_cmd(["disconnect"], timeout=8)
+    time.sleep(0.5)
 
-    if not _safe_warp_cmd(["registration", "delete"], timeout=10):
-        log("删除注册失败（可能未注册），继续...", "WARN")
-    time.sleep(1)
+    _safe_warp_cmd(["registration", "delete"], timeout=8)
+    time.sleep(0.5)
 
-    if not _safe_warp_cmd(["registration", "new"], timeout=15):
-        log("注册新 WARP 节点超时或失败，尝试重启服务...", "WARN")
+    if not _safe_warp_cmd(["registration", "new"], timeout=12):
+        log("注册新 WARP 节点失败，尝试重启 warp-svc 服务...", "WARN")
         try:
-            subprocess.run(["sudo", "systemctl", "restart", "warp-svc"],
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False)
-            time.sleep(3)
+            subprocess.run(
+                ["sudo", "systemctl", "restart", "warp-svc"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=10,
+                check=False
+            )
+            time.sleep(2)
             _safe_warp_cmd(["registration", "new"], timeout=12)
         except Exception:
             pass
 
-    time.sleep(2)
-    _safe_warp_cmd(["connect"], timeout=12)
-    time.sleep(6)
+    time.sleep(0.5)
+    _safe_warp_cmd(["connect"], timeout=10)
 
-    try:
-        new_ip = requests.get("https://api.ipify.org", timeout=8).text.strip()
-        log(f"WARP 重连成功，新 IP: {new_ip}")
+    new_ip = ""
+    for wait_round in range(6):
+        time.sleep(1.5)
+        ip = get_current_ip(timeout=3)
+        if ip:
+            new_ip = ip
+            if not avoid_ip or new_ip != avoid_ip:
+                break
+            if wait_round == 2:
+                _safe_warp_cmd(["connect"], timeout=8)
+
+    if new_ip:
+        if avoid_ip and new_ip == avoid_ip:
+            log(f"WARP 连接后仍为原生 IP ({new_ip})，继续尝试执行", "WARN")
+            return False
+        log(f"✅ WARP 重连成功，新 IP: {new_ip}")
         return True
-    except Exception as e:
-        log(f"WARP 连接后网络不通 ({e})，断开 WARP 恢复默认网络继续执行...", "WARN")
-        _safe_warp_cmd(["disconnect"], timeout=10)
-        time.sleep(3)
-        return False
+
+    log("WARP 连接后网络不可达，断开 WARP 恢复默认网络继续执行...", "WARN")
+    _safe_warp_cmd(["disconnect"], timeout=8)
+    time.sleep(1.5)
+    return False
 
 
 def take_screenshot(sb, account_index: int, suffix: str) -> str:
+    ensure_driver_connected(sb)
     timestamp = datetime.now().strftime("%H%M%S")
     filename = f"acc{account_index}-{suffix}-{timestamp}.png"
     filepath = str(OUTPUT_DIR / filename)
@@ -176,9 +277,17 @@ def take_screenshot(sb, account_index: int, suffix: str) -> str:
         return ""
 
 
-# ====================== 广告弹窗与引导遮罩屏蔽 ======================
+# ====================== 广告弹窗、宣传弹窗与停机通知遮罩清理 ======================
 def block_ads_modals(sb):
-    """屏蔽干扰性弹窗，并关闭新手引导与 Cookie 遮罩（仅在登录成功后调用）"""
+    """
+    屏蔽干扰性弹窗，并自动点击关闭：
+    - Cookie 隐私遮罩 (#qc-cmp2-container)
+    - 新手引导 (Skip / 跳过)
+    - 活动宣传弹窗如 Fallen Star (Not now)
+    - 系统停机通知弹窗如 Server Stopped due to high CPU (Got it)
+    （严禁触碰 .wisp-start-captcha-modal 验证弹窗）
+    """
+    ensure_driver_connected(sb)
     css = """
     .wisp-offer-modal, .instagram-modal, .qc-cmp2-summary-section,
     #qc-cmp2-container, .qc-cmp2-container {
@@ -186,38 +295,51 @@ def block_ads_modals(sb):
     }
     """
     try:
-        sb.execute_script(f'''
-            var style = document.createElement('style');
-            style.textContent = {json.dumps(css)};
-            document.head.appendChild(style);
-        ''')
-        log("✅ 已注入广告屏蔽 CSS")
-    except Exception as e:
-        log(f"注入屏蔽 CSS 失败: {e}", "WARN")
-
-    try:
-        sb.execute_script('''
+        dismissed = sb.execute_script(f'''
+            if (!document.getElementById('wisp-adblock-style')) {{
+                var style = document.createElement('style');
+                style.id = 'wisp-adblock-style';
+                style.textContent = {json.dumps(css)};
+                document.head.appendChild(style);
+            }}
             var cmp = document.getElementById('qc-cmp2-container');
             if (cmp) cmp.remove();
-            var btns = document.querySelectorAll('button, a, span');
-            for (var i = 0; i < btns.length; i++) {
-                var t = (btns[i].innerText || '').trim().toLowerCase();
-                if (t === 'skip' || t === '跳过') {
-                    btns[i].click();
-                }
-            }
+
+            var dismissTexts = ['skip', '跳过', 'not now', 'got it', 'maybe later', 'no thanks', 'dismiss'];
+            var clickedList = [];
+            var btns = document.querySelectorAll('button, a, [role="button"], span');
+
+            for (var i = 0; i < btns.length; i++) {{
+                var el = btns[i];
+                if (el.closest && el.closest('.wisp-start-captcha-modal')) continue;
+                var st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || (!el.offsetWidth && !el.offsetHeight)) continue;
+
+                var t = (el.innerText || el.textContent || '').trim().toLowerCase();
+                if (dismissTexts.indexOf(t) !== -1) {{
+                    el.click();
+                    clickedList.push(t);
+                }}
+            }}
+            return clickedList;
         ''')
-    except Exception:
-        pass
+        if dismissed:
+            log(f"✅ 已自动关闭弹窗遮罩按钮: {dismissed}")
+            time.sleep(0.4)
+    except Exception as e:
+        log(f"清理弹窗遮罩异常: {e}", "WARN")
 
 
 # ====================== Turnstile 处理 ======================
 def check_turnstile_solved(sb) -> bool:
     """检查当前页面/弹窗中的 Turnstile 是否已完成"""
+    ensure_driver_connected(sb)
     try:
         return bool(sb.execute_script('''
-            var inp = document.querySelector('input[name="cf-turnstile-response"]');
-            if (inp && inp.value && inp.value.length > 20) return true;
+            var inputs = document.querySelectorAll('input[name="cf-turnstile-response"]');
+            for (var i = 0; i < inputs.length; i++) {
+                if (inputs[i].value && inputs[i].value.length > 20) return true;
+            }
             var iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
             if (iframe && iframe.getAttribute("data-state") === "solved") return true;
             var success = document.getElementById('success');
@@ -227,98 +349,178 @@ def check_turnstile_solved(sb) -> bool:
         return False
 
 
-def wait_for_turnstile_success(sb, timeout: int = 30) -> bool:
-    """等待并点击登录页 Turnstile"""
+def _has_visible_turnstile_error(sb) -> bool:
+    """检测登录页是否已弹出可见的 Turnstile 加载失败提示"""
+    ensure_driver_connected(sb)
+    try:
+        return bool(sb.execute_script('''
+            var keywords = [
+                "human check couldn't load",
+                "human check could not load",
+                "turn off blockers or extensions"
+            ];
+            var els = document.querySelectorAll('div, p, span, small');
+            for (var i = 0; i < els.length; i++) {
+                var el = els[i];
+                if (el.children.length > 3) continue;
+                var st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                if (!el.offsetWidth && !el.offsetHeight) continue;
+                var txt = (el.innerText || '').toLowerCase();
+                for (var j = 0; j < keywords.length; j++) {
+                    if (txt.includes(keywords[j])) return true;
+                }
+            }
+            return false;
+        '''))
+    except Exception:
+        return False
+
+
+def _center_turnstile_widget(sb):
+    """将 Turnstile 容器滚动到视口中央并移出输入框焦点"""
+    ensure_driver_connected(sb)
+    try:
+        sb.execute_script('''
+            if (document.activeElement && document.activeElement.blur) {
+                document.activeElement.blur();
+            }
+            var target = document.querySelector(
+                '.wisp-start-captcha-modal iframe[src*="challenges.cloudflare.com"], ' +
+                '.wisp-start-captcha-modal .cf-turnstile, ' +
+                'iframe[src*="challenges.cloudflare.com"], ' +
+                '.cf-turnstile'
+            );
+            if (target && target.scrollIntoView) {
+                target.scrollIntoView({block: 'center', inline: 'center'});
+            }
+        ''')
+    except Exception:
+        pass
+
+
+def wait_for_turnstile_success(sb, timeout: int = 28) -> bool:
+    """高频检测并点击登录页 Turnstile，遇到报错立即终止换 IP"""
     log("等待 Turnstile 验证...")
+    _center_turnstile_widget(sb)
+
     start = time.time()
-    last_click = 0
+    last_click = 0.0
+    error_hits = 0
+
     while time.time() - start < timeout:
         if check_turnstile_solved(sb):
             log("✅ Turnstile 验证成功")
             return True
-        if time.time() - last_click > 3:
+
+        if _has_visible_turnstile_error(sb):
+            error_hits += 1
+            if error_hits >= 2:
+                log("❌ 检测到 Turnstile 组件加载失败提示，立即终止并切换 IP", "WARN")
+                return False
+        else:
+            error_hits = 0
+
+        now = time.time()
+        if (last_click == 0.0 and now - start >= 1.0) or (last_click > 0.0 and now - last_click >= 4.0):
+            _center_turnstile_widget(sb)
             try:
                 sb.uc_gui_click_captcha()
+                ensure_driver_connected(sb)
                 last_click = time.time()
                 log("点击 Turnstile")
             except Exception as e:
+                ensure_driver_connected(sb)
+                last_click = time.time()
                 log(f"点击 Turnstile 异常: {e}", "WARN")
-        time.sleep(1)
+
+        time.sleep(0.5)
+
+    if check_turnstile_solved(sb):
+        log("✅ Turnstile 验证成功")
+        return True
+
     log("⏰ Turnstile 验证超时", "WARN")
     return False
 
 
-def handle_restart_turnstile_modal(sb, timeout: int = 90) -> bool:
-    """
-    处理点击 Start 后弹出的 CF Turnstile 验证弹窗。
-    弹窗选择器: .wisp-start-captcha-modal
-    """
-    log("等待 CF Turnstile 重启验证弹窗...")
-    start = time.time()
+def is_start_captcha_modal_visible(sb) -> bool:
+    """检查启动/重启时的 .wisp-start-captcha-modal 是否正处于显示状态"""
+    ensure_driver_connected(sb)
+    try:
+        return bool(sb.execute_script('''
+            var el = document.querySelector('.wisp-start-captcha-modal');
+            if (!el) return false;
+            var st = window.getComputedStyle(el);
+            return st.display !== 'none' && st.visibility !== 'hidden' && (el.offsetWidth > 0 || el.offsetHeight > 0);
+        '''))
+    except Exception:
+        return False
 
+
+def handle_restart_turnstile_modal(sb, wait_appear: float = 4.0, timeout: int = 75) -> bool:
+    """处理点击 Start/Restart 后弹出的 CF Turnstile 验证弹窗"""
+    start = time.time()
     modal_appeared = False
-    for _ in range(15):
-        try:
-            exists = sb.execute_script('''
-                var el = document.querySelector('.wisp-start-captcha-modal');
-                return !!(el && getComputedStyle(el).display !== 'none');
-            ''')
-            if exists:
-                modal_appeared = True
-                log("CF Turnstile 弹窗已出现")
-                break
-        except Exception:
-            pass
-        time.sleep(1)
+
+    while time.time() - start < wait_appear:
+        if is_start_captcha_modal_visible(sb):
+            modal_appeared = True
+            log("CF Turnstile 弹窗已出现")
+            break
+        time.sleep(0.5)
 
     if not modal_appeared:
-        log("CF Turnstile 弹窗未出现，可能无需验证", "WARN")
         return True
 
-    last_click = 0
+    last_click = 0.0
     while time.time() - start < timeout:
         try:
-            modal_visible = sb.execute_script('''
-                var el = document.querySelector('.wisp-start-captcha-modal');
-                return !!(el && getComputedStyle(el).display !== 'none');
-            ''')
-            if not modal_visible:
+            if not is_start_captcha_modal_visible(sb):
                 log("✅ CF Turnstile 弹窗已关闭，验证完成")
                 return True
 
             if check_turnstile_solved(sb):
-                log("Turnstile 已解决，等待弹窗自动关闭...")
-                for _ in range(15):
-                    closed = sb.execute_script('''
-                        var el = document.querySelector('.wisp-start-captcha-modal');
-                        return !(el && getComputedStyle(el).display !== 'none');
-                    ''')
-                    if closed:
+                log("弹窗内 Turnstile 已通过，等待弹窗关闭...")
+                for _ in range(16):
+                    if not is_start_captcha_modal_visible(sb):
                         log("✅ 弹窗已自动关闭")
                         return True
-                    time.sleep(1)
+                    time.sleep(0.5)
+
                 try:
+                    ensure_driver_connected(sb)
                     sb.execute_script('''
-                        var btn = document.querySelector(
-                            '.wisp-start-captcha-btn[data-action="cancel"],' +
-                            '.wisp-start-captcha-modal button[type="submit"],' +
-                            '.wisp-start-captcha-modal .submit-btn'
+                        var btns = document.querySelectorAll(
+                            '.wisp-start-captcha-modal button, .wisp-start-captcha-modal [role="button"]'
                         );
-                        if (btn) btn.click();
+                        for (var i = 0; i < btns.length; i++) {
+                            var b = btns[i];
+                            var act = (b.getAttribute('data-action') || '').toLowerCase();
+                            var txt = (b.innerText || '').trim().toLowerCase();
+                            if (act === 'cancel' || txt.includes('cancel') || txt.includes('取消') || txt.includes('close')) {
+                                continue;
+                            }
+                            b.click();
+                            return true;
+                        }
+                        return false;
                     ''')
-                    time.sleep(2)
-                    return True
+                    time.sleep(1)
                 except Exception:
                     pass
                 return True
 
             now = time.time()
-            if now - last_click > 3:
+            if now - last_click >= 4.0:
+                _center_turnstile_widget(sb)
                 try:
                     sb.uc_gui_click_captcha()
-                    last_click = now
+                    ensure_driver_connected(sb)
+                    last_click = time.time()
                     log("CF弹窗内点击 Turnstile (uc_gui)")
                 except Exception:
+                    ensure_driver_connected(sb)
                     try:
                         sb.execute_script('''
                             var ts = document.querySelector(
@@ -327,87 +529,217 @@ def handle_restart_turnstile_modal(sb, timeout: int = 90) -> bool:
                             );
                             if (ts) ts.click();
                         ''')
-                        last_click = now
+                        last_click = time.time()
                         log("CF弹窗内点击 Turnstile (JS)")
                     except Exception as e:
+                        last_click = time.time()
                         log(f"CF弹窗 Turnstile 点击失败: {e}", "WARN")
 
         except Exception as e:
             log(f"CF Turnstile 弹窗处理异常: {e}", "WARN")
 
-        time.sleep(1)
+        time.sleep(0.5)
 
-    try:
-        if sb.execute_script('return !document.querySelector(".wisp-start-captcha-modal") || getComputedStyle(document.querySelector(".wisp-start-captcha-modal")).display === "none";'):
-            log("✅ 超时后弹窗已消失")
-            return True
-        if check_turnstile_solved(sb):
-            log("✅ 超时后 Turnstile 已完成")
-            return True
-    except Exception:
-        pass
+    if not is_start_captcha_modal_visible(sb) or check_turnstile_solved(sb):
+        return True
 
     log("CF Turnstile 弹窗处理超时", "WARN")
     return False
 
 
-# ====================== 广告页面处理 ======================
-def _get_page_situation(sb) -> str:
+# ====================== 服务器 API 状态查询 ======================
+def get_servers(sb) -> List[str]:
+    log("通过 fetch 请求服务器列表...")
+    ensure_driver_connected(sb)
     try:
-        current_url = sb.get_current_url()
-    except Exception:
+        result = sb.execute_async_script('''
+            var callback = arguments[arguments.length - 1];
+            var ctrl = new AbortController();
+            var timer = setTimeout(function() { ctrl.abort(); }, 8000);
+            fetch('/client/api/servers/status', {
+                method: 'GET',
+                headers: { 'Accept': 'application/json' },
+                signal: ctrl.signal
+            })
+            .then(function(res) { clearTimeout(timer); return res.json(); })
+            .then(function(data) {
+                if (data && data.servers) {
+                    callback(data.servers.map(function(s) { return s.identifier; }));
+                } else {
+                    callback([]);
+                }
+            })
+            .catch(function() { clearTimeout(timer); callback([]); });
+        ''')
+        if result and isinstance(result, list):
+            ids = [str(i) for i in result if i]
+            if ids:
+                masked = [mask_server_id(i) for i in ids]
+                log(f"成功获取服务器列表，共 {len(ids)} 台: {masked}")
+                return ids
+    except Exception as e:
+        log(f"fetch 请求失败: {e}", "ERROR")
+
+    ensure_driver_connected(sb)
+    try:
+        dom_ids = sb.execute_script('''
+            var cards = document.querySelectorAll(
+                '[data-server-id], .server-card, .server-item, a[href*="/client/servers/"]'
+            );
+            var out = [];
+            cards.forEach(function(el) {
+                var sid = el.getAttribute('data-server-id');
+                if (!sid && el.href) {
+                    var m = el.href.match(/\\/servers\\/([a-zA-Z0-9_-]+)/);
+                    if (m) sid = m[1];
+                }
+                if (sid && out.indexOf(sid) === -1) out.push(sid);
+            });
+            return out;
+        ''')
+        if dom_ids:
+            masked = [mask_server_id(i) for i in dom_ids]
+            log(f"从 DOM 提取到服务器，共 {len(dom_ids)} 台: {masked}")
+            return list(dom_ids)
+    except Exception as e:
+        log(f"DOM 提取失败: {e}", "WARN")
+
+    log("未能获取任何服务器标识符", "ERROR")
+    return []
+
+
+def get_server_state(sb, identifier: str) -> Optional[str]:
+    """查询单台服务器当前的 current_state (running / starting / stopping / offline)"""
+    ensure_driver_connected(sb)
+    try:
+        state = sb.execute_async_script(f'''
+            var callback = arguments[arguments.length - 1];
+            var serverId = {json.dumps(identifier)};
+            var ctrl = new AbortController();
+            var timer = setTimeout(function() {{ ctrl.abort(); }}, 8000);
+            fetch('/client/api/servers/status', {{
+                method: 'GET',
+                headers: {{ 'Accept': 'application/json' }},
+                signal: ctrl.signal
+            }})
+            .then(function(res) {{ clearTimeout(timer); return res.json(); }})
+            .then(function(data) {{
+                if (!data || !data.servers) {{ callback(null); return; }}
+                var server = data.servers.find(function(s) {{
+                    return s.identifier === serverId;
+                }});
+                callback(server && server.current_state ? String(server.current_state).toLowerCase() : null);
+            }})
+            .catch(function() {{ clearTimeout(timer); callback(null); }});
+        ''')
+        return str(state).lower().strip() if state else None
+    except Exception as e:
+        log(f"获取服务器状态异常: {e}", "WARN")
+        return None
+
+
+# ====================== 广告页面处理 ======================
+def _get_page_situation(sb, identifier: str = "") -> str:
+    current_url = safe_get_current_url(sb)
+    if not current_url:
         return 'unknown'
 
-    # 检查 URL 路径是否为广告页（兼容 venatus-reward-demo-prod 和 reward-video）
     if is_ad_or_reward_url(current_url):
         return 'reward'
 
     try:
-        adblocker = sb.execute_script('''
+        info = sb.execute_script('''
             var box = document.querySelector('.check-box');
             var title = document.querySelector('.check-title');
-            return !!(box || (title && title.textContent.toLowerCase().includes('adblocker')));
+            if (box || (title && title.textContent.toLowerCase().includes('adblocker'))) {
+                return 'adblocker';
+            }
+            if (document.getElementById('embedWatchBtn') || document.getElementById('embedPlayBtn')) {
+                return 'reward';
+            }
+            var modal = document.querySelector('.wisp-start-captcha-modal');
+            if (modal) {
+                var st = window.getComputedStyle(modal);
+                if (st.display !== 'none' && st.visibility !== 'hidden' && (modal.offsetWidth > 0 || modal.offsetHeight > 0)) {
+                    return 'captcha_modal';
+                }
+            }
+            return '';
         ''')
-        if adblocker:
-            return 'adblocker'
+        if info:
+            return info
     except Exception:
         pass
 
-    try:
-        has_embed_btn = sb.execute_script('''
-            return !!(document.getElementById('embedWatchBtn') || 
-                      document.getElementById('embedPlayBtn'));
-        ''')
-        if has_embed_btn:
-            return 'reward'
-    except Exception:
-        pass
+    if identifier and is_console_url(current_url, identifier):
+        return 'console'
 
     return 'unknown'
 
 
 def _dismiss_alert_if_present(sb) -> bool:
+    ensure_driver_connected(sb)
     try:
         alert = sb.driver.switch_to.alert
         alert_text = alert.text
-        log(f"发现 Alert 弹窗: {alert_text[:100]}")
+        log(f"发现 Alert/Confirm 弹窗: {alert_text[:100]}")
         alert.accept()
-        log("✅ Alert 弹窗已关闭（点击确定）")
-        time.sleep(1)
+        log("✅ Alert/Confirm 弹窗已确认关闭")
+        time.sleep(0.5)
         return True
+    except Exception:
+        return False
+
+
+def _accept_confirm_modals(sb) -> bool:
+    """确认页面内可能弹出的二次确认对话框（如强制终止 Kill 确认框）"""
+    ensure_driver_connected(sb)
+    try:
+        clicked = sb.execute_script('''
+            var modals = document.querySelectorAll(
+                '.modal, [role="dialog"], .swal2-container, [class*="confirm-modal"], [class*="wisp-"][class*="modal"]'
+            );
+            for (var i = 0; i < modals.length; i++) {
+                var m = modals[i];
+                if (m.classList.contains('wisp-start-captcha-modal') || m.classList.contains('wisp-offer-modal')) continue;
+                var st = window.getComputedStyle(m);
+                if (st.display === 'none' || st.visibility === 'hidden' || (!m.offsetWidth && !m.offsetHeight)) continue;
+                var btns = m.querySelectorAll('button, [role="button"]');
+                for (var j = 0; j < btns.length; j++) {
+                    var b = btns[j];
+                    var txt = (b.innerText || '').trim().toLowerCase();
+                    var act = (b.getAttribute('data-action') || '').toLowerCase();
+                    if (txt.includes('cancel') || txt.includes('close') || txt === 'no' || txt.includes('取消') || act === 'cancel') {
+                        continue;
+                    }
+                    if (
+                        txt.includes('kill') || txt.includes('confirm') || txt.includes('force') ||
+                        txt.includes('yes') || txt === 'ok' || txt.includes('确认') || txt.includes('确定') ||
+                        act === 'confirm' || act === 'kill' || b.className.toLowerCase().includes('danger')
+                    ) {
+                        b.click();
+                        return true;
+                    }
+                }
+            }
+            return false;
+        ''')
+        if clicked:
+            log("✅ 已点击页面二次确认弹窗按钮")
+        return bool(clicked)
     except Exception:
         return False
 
 
 def _handle_adblocker_page(sb) -> bool:
     log("检测到广告拦截器页面，尝试点击 'Check again'...")
+    ensure_driver_connected(sb)
     try:
         sb.execute_script('''
             var btn = document.getElementById('recheck-btn');
             if (btn) btn.click();
         ''')
-        log("✅ 已点击 'Check again'")
-        time.sleep(3)
+        time.sleep(2)
         return True
     except Exception as e:
         log(f"点击 'Check again' 失败: {e}", "WARN")
@@ -420,6 +752,7 @@ def _wait_for_reward_btn_ready(sb, timeout: int = 90) -> bool:
 
     while time.time() - start < timeout:
         elapsed = int(time.time() - start)
+        ensure_driver_connected(sb)
         try:
             result = sb.execute_script('''
                 var btn = document.getElementById('embedWatchBtn');
@@ -446,16 +779,15 @@ def _wait_for_reward_btn_ready(sb, timeout: int = 90) -> bool:
             if result and result.get('ready'):
                 log("✅ 广告已就绪，Watch ad 按钮可点击")
                 return True
-            else:
+            elif elapsed > 0 and elapsed % 12 == 0:
                 reason = result.get('reason', '?') if result else '?'
                 status_text = result.get('statusText', '') if result else ''
-                if elapsed % 10 == 0:
-                    log(f"广告加载中... [{elapsed}s] reason={reason} status='{status_text[:60]}'")
+                log(f"广告加载中... [{elapsed}s] reason={reason} status='{status_text[:60]}'")
 
-        except Exception as e:
-            log(f"检查广告就绪状态异常: {e}", "WARN")
+        except Exception:
+            pass
 
-        time.sleep(2)
+        time.sleep(1)
 
     log(f"⏰ 广告按钮等待超时 ({timeout}s)", "WARN")
     return False
@@ -463,6 +795,7 @@ def _wait_for_reward_btn_ready(sb, timeout: int = 90) -> bool:
 
 def _click_watch_ad_btn(sb) -> bool:
     log("点击 'Watch ad to continue' 按钮...")
+    ensure_driver_connected(sb)
     methods = [
         lambda: sb.execute_script('''
             var btn = document.getElementById('embedWatchBtn');
@@ -481,10 +814,10 @@ def _click_watch_ad_btn(sb) -> bool:
 
     for i, method in enumerate(methods, 1):
         try:
-            result = method()
-            if result:
+            ensure_driver_connected(sb)
+            if method():
                 log(f"✅ 广告按钮点击成功（方式{i}）")
-                time.sleep(1)
+                time.sleep(0.5)
                 return True
         except Exception as e:
             log(f"广告按钮点击方式{i}失败: {e}", "WARN")
@@ -494,11 +827,6 @@ def _click_watch_ad_btn(sb) -> bool:
 
 
 def _wait_for_ad_completion(sb, identifier: str, timeout: int = 300) -> bool:
-    """
-    等待广告观看完成。
-    注意：因为广告页 URL 为 /client/venatus-reward-demo-prod?return=.../servers/{id}/console，
-    必须检查 urlparse(current_url).path 而不是整个 current_url，否则会在第 0 秒误判已回到控制台！
-    """
     safe_id = mask_server_id(identifier)
     log(f"广告开始播放，等待完成（最长 {timeout}s）: {safe_id}")
     start = time.time()
@@ -506,26 +834,22 @@ def _wait_for_ad_completion(sb, identifier: str, timeout: int = 300) -> bool:
     while time.time() - start < timeout:
         elapsed = int(time.time() - start)
         try:
-            # 檢查是否有無廣告 Alert 彈窗
             if _dismiss_alert_if_present(sb):
                 log(f"✅ 广告播放期间处理了 Alert 弹窗: {safe_id}")
-                time.sleep(3)
+                time.sleep(1.5)
 
-            current_url = sb.get_current_url()
+            current_url = safe_get_current_url(sb)
 
-            # 信号1: URL 含 rewardDone=1
             if "rewardDone=1" in current_url:
                 log(f"✅ 广告完成 [rewardDone=1]: {safe_id}")
-                time.sleep(3)
+                time.sleep(1.5)
                 return True
 
-            # 信号2: URL 的主路径（不含 ?return= 参数）真正回到了控制台
             if is_console_url(current_url, identifier):
                 log(f"✅ 广告完成 [已跳转回控制台]: {safe_id}")
-                time.sleep(3)
+                time.sleep(1)
                 return True
 
-            # 信号3: embedStatus 显示完成文字
             try:
                 status_info = sb.execute_script('''
                     var st = document.getElementById('embedStatus');
@@ -540,72 +864,32 @@ def _wait_for_ad_completion(sb, identifier: str, timeout: int = 300) -> bool:
                     text = status_info.get('text', '').lower()
                     if any(kw in text for kw in ['starting', 'saving', 'returning', 'session', 'complete', 'redirect']):
                         log(f"✅ 广告完成 [embedStatus='{text[:50]}']: {safe_id}")
-                        # 等待页面自动跳转回控制台（最多等 20 秒）
                         for _ in range(20):
-                            if is_console_url(sb.get_current_url(), identifier):
+                            if is_console_url(safe_get_current_url(sb), identifier):
                                 log("✅ 已自动跳转回控制台")
                                 break
-                            time.sleep(1)
+                            time.sleep(0.5)
                         return True
             except Exception:
                 pass
 
-            # 信号4: 页面主路径已离开广告页
-            if not is_ad_or_reward_url(current_url) and elapsed > 10:
-                situation = _get_page_situation(sb)
+            if not is_ad_or_reward_url(current_url) and elapsed > 8:
+                situation = _get_page_situation(sb, identifier)
                 if situation not in ('reward', 'adblocker', 'unknown'):
                     log(f"✅ 广告完成 [页面已跳转到: {current_url[:80]}]: {safe_id}")
                     return True
 
-            if elapsed % 10 == 0:
+            if elapsed > 0 and elapsed % 15 == 0:
                 path_only = urlparse(current_url).path
                 log(f"正在观看广告... [{elapsed}s] 当前路径={path_only}")
 
         except Exception as e:
             log(f"广告完成检测异常: {e}", "WARN")
 
-        time.sleep(3)
+        time.sleep(1.5)
 
     log(f"⚠️ 广告等待超时 ({timeout}s): {safe_id}", "WARN")
     return False
-
-
-def handle_reward_ad_flow(sb, identifier: str, console_url: str) -> bool:
-    safe_id = mask_server_id(identifier)
-    log(f"广告流程处理开始: {safe_id}")
-
-    ad_flow_timeout = 15
-    start = time.time()
-
-    while time.time() - start < ad_flow_timeout:
-        if _dismiss_alert_if_present(sb):
-            log("✅ 已处理 Alert 弹窗（无广告情况），继续CF验证")
-            return True
-
-        situation = _get_page_situation(sb)
-        log(f"当前页面情况: {situation}")
-
-        if situation == 'reward':
-            return _execute_reward_ad_watch(sb, identifier)
-
-        elif situation == 'adblocker':
-            log("检测到广告拦截器页面")
-            _handle_adblocker_page(sb)
-            time.sleep(3)
-            continue
-
-        elif situation == 'console':
-            log("当前在控制台页面，无需处理广告")
-            return True
-
-        time.sleep(1)
-
-    if _dismiss_alert_if_present(sb):
-        log("✅ 超时后处理 Alert 弹窗")
-        return True
-
-    log("广告流程等待超时，继续执行CF验证", "WARN")
-    return True
 
 
 def _execute_reward_ad_watch(sb, identifier: str) -> bool:
@@ -613,52 +897,110 @@ def _execute_reward_ad_watch(sb, identifier: str) -> bool:
     log(f"进入广告观看流程: {safe_id}")
 
     btn_ready = _wait_for_reward_btn_ready(sb, timeout=90)
-
     if not btn_ready:
         if _dismiss_alert_if_present(sb):
-            log("✅ 广告按钮未就绪但检测到 Alert（无广告），继续CF验证")
             return True
-
-        current_url = sb.get_current_url()
-        if not is_ad_or_reward_url(current_url):
-            log(f"广告页面已自动跳转: {current_url[:80]}")
+        if not is_ad_or_reward_url(safe_get_current_url(sb)):
             return True
-
-        log("广告按钮未就绪，继续CF验证", "WARN")
         return True
 
     if _dismiss_alert_if_present(sb):
-        log("✅ 点击前检测到 Alert（无广告），继续CF验证")
         return True
 
     if not _click_watch_ad_btn(sb):
-        log("广告按钮点击失败，继续CF验证", "WARN")
         return True
 
     _wait_for_ad_completion(sb, identifier, timeout=300)
     _dismiss_alert_if_present(sb)
-
     log(f"广告流程结束: {safe_id}")
     return True
 
 
+def handle_post_power_gates(
+    sb,
+    identifier: str,
+    console_url: str,
+    prev_state: Optional[str] = None,
+    max_gate_wait: float = 6.0
+) -> bool:
+    """
+    快速检测点击 Start / Restart 后的前置关卡（激励广告页 / Alert / CF Turnstile 弹窗）。
+    若后端状态已响应且无弹窗/广告，约 2 秒内立即放行进入状态监控。
+    """
+    safe_id = mask_server_id(identifier)
+    start = time.time()
+    entered_ad = False
+    last_state_check = 0.0
+
+    while time.time() - start < max_gate_wait:
+        if _dismiss_alert_if_present(sb):
+            log("✅ 已处理无广告 Alert 弹窗")
+            break
+
+        situation = _get_page_situation(sb, identifier)
+
+        if situation == 'reward':
+            entered_ad = True
+            _execute_reward_ad_watch(sb, identifier)
+            break
+
+        if situation == 'adblocker':
+            _handle_adblocker_page(sb)
+            continue
+
+        if situation == 'captcha_modal':
+            log("检测到 CF Turnstile 验证弹窗，开始验证...")
+            handle_restart_turnstile_modal(sb, wait_appear=1.0, timeout=75)
+            block_ads_modals(sb)
+            return True
+
+        now = time.time()
+        if situation == 'console' and (now - start >= 1.5) and (now - last_state_check >= 1.5):
+            last_state_check = now
+            cur_state = get_server_state(sb, identifier)
+            if cur_state in ('starting', 'stopping') or (prev_state in ('offline', 'stopped') and cur_state == 'running'):
+                log(f"⚡ 服务器后端状态已响应 ({cur_state})，直接进入状态监控: {safe_id}")
+                block_ads_modals(sb)
+                return True
+
+        time.sleep(0.5)
+
+    _dismiss_alert_if_present(sb)
+
+    current_url = safe_get_current_url(sb)
+    if not is_console_url(current_url, identifier) or is_ad_or_reward_url(current_url):
+        log(f"返回控制台页面: {safe_id}")
+        safe_open(sb, console_url, reconnect_time=2.5)
+        _wait_console_interactive(sb, timeout=4.0)
+
+    block_ads_modals(sb)
+
+    if entered_ad:
+        handle_restart_turnstile_modal(sb, wait_appear=6.0, timeout=75)
+    elif is_start_captcha_modal_visible(sb):
+        handle_restart_turnstile_modal(sb, wait_appear=1.0, timeout=75)
+
+    block_ads_modals(sb)
+    return True
+
+
 # ====================== 登录流程 ======================
-def _find_visible_selector(sb, selectors: List[str], timeout: int = 15) -> Optional[str]:
-    """轮询多个候选 CSS 选择器，返回第一个可见的元素选择器"""
+def _find_visible_selector(sb, selectors: List[str], timeout: float = 12.0) -> Optional[str]:
     start = time.time()
     while time.time() - start < timeout:
+        ensure_driver_connected(sb)
         for sel in selectors:
             try:
                 if sb.is_element_visible(sel):
                     return sel
             except Exception:
                 continue
-        time.sleep(0.5)
+        time.sleep(0.4)
     return None
 
 
 def _click_login_submit(sb, pwd_sel: str) -> bool:
-    """兼容新版/旧版登录页的提交按钮点击"""
+    ensure_driver_connected(sb)
     for sel in ('button[type="submit"]', 'button.login-btn', 'form button[type="submit"]'):
         try:
             if sb.is_element_visible(sel):
@@ -668,7 +1010,6 @@ def _click_login_submit(sb, pwd_sel: str) -> bool:
         except Exception:
             continue
 
-    # 按按钮文本精准匹配 "Log in" / "Sign in"（避开 Discord/Google/GitHub 快捷登录按钮）
     try:
         clicked = sb.execute_script('''
             var btns = document.querySelectorAll('button, input[type="submit"]');
@@ -693,10 +1034,9 @@ def _click_login_submit(sb, pwd_sel: str) -> bool:
         if clicked:
             log("✅ 已通过文本/表单提交登录")
             return True
-    except Exception as e:
-        log(f"JS 提交登录异常: {e}", "WARN")
+    except Exception:
+        pass
 
-    # 兜底：在密码框直接按回车提交
     try:
         sb.type(pwd_sel, "\n")
         log("✅ 已通过回车提交登录")
@@ -723,215 +1063,301 @@ def login(sb, email: str, password: str) -> bool:
     ]
 
     log("访问登录页...")
-    sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=10)
-    time.sleep(4)
+    safe_open(sb, LOGIN_URL, reconnect_time=5.0)
 
-    email_sel = _find_visible_selector(sb, EMAIL_SELECTORS, timeout=15)
+    if "/dashboard" in safe_get_current_url(sb):
+        log("✅ 当前会话已处于仪表盘")
+        block_ads_modals(sb)
+        return True
+
+    email_sel = _find_visible_selector(sb, EMAIL_SELECTORS, timeout=12.0)
     if not email_sel:
-        log("未找到登录表单，尝试重新连接...", "WARN")
-        sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=10)
-        time.sleep(5)
-        email_sel = _find_visible_selector(sb, EMAIL_SELECTORS, timeout=12)
+        log("首次加载未出现登录框，重连一次...", "WARN")
+        safe_open(sb, LOGIN_URL, reconnect_time=5.0)
+        email_sel = _find_visible_selector(sb, EMAIL_SELECTORS, timeout=10.0)
 
     if not email_sel:
-        try:
-            inputs_info = sb.execute_script('''
-                return Array.from(document.querySelectorAll('input')).map(function(el) {
-                    return {tag: el.tagName, type: el.type, id: el.id, name: el.name, placeholder: el.placeholder};
-                });
-            ''')
-            log(f"页面现有 input 列表: {inputs_info}", "WARN")
-        except Exception:
-            pass
-        log("仍然未找到邮箱输入框", "ERROR")
+        log("未找到邮箱输入框", "ERROR")
         return False
 
-    pwd_sel = _find_visible_selector(sb, PASSWORD_SELECTORS, timeout=10)
+    pwd_sel = _find_visible_selector(sb, PASSWORD_SELECTORS, timeout=6.0)
     if not pwd_sel:
         log("未找到密码输入框", "ERROR")
         return False
 
     log(f"✅ 找到登录表单 (email={email_sel}, password={pwd_sel})")
-
-    log("填写登录信息...")
+    sb.clear(email_sel)
     sb.type(email_sel, email)
-    time.sleep(0.5)
+    time.sleep(0.2)
+    sb.clear(pwd_sel)
     sb.type(pwd_sel, password)
-    time.sleep(0.5)
+    time.sleep(0.3)
 
-    if not wait_for_turnstile_success(sb, timeout=35):
-        log("登录 Turnstile 未通过", "ERROR")
+    if not wait_for_turnstile_success(sb, timeout=28):
+        log("当前 IP 登录页 Turnstile 未通过", "WARN")
         return False
 
     log("提交登录...")
     if not _click_login_submit(sb, pwd_sel):
-        log("提交登录失败", "ERROR")
+        log("提交登录按钮点击失败", "WARN")
         return False
 
     log("等待跳转到仪表盘...")
-    for _ in range(15):
-        if "/dashboard" in sb.get_current_url() or "/client/dashboard" in sb.get_current_url():
-            log("已跳转到仪表盘")
+    redirected = False
+    for _ in range(36):
+        cur_url = safe_get_current_url(sb)
+        if "/dashboard" in cur_url or "/client/dashboard" in cur_url:
+            redirected = True
             break
-        time.sleep(1)
-    else:
-        log("登录后未成功跳转到仪表盘", "ERROR")
+        time.sleep(0.5)
+
+    if not redirected:
+        log("提交后未成功跳转到仪表盘", "WARN")
         return False
 
     block_ads_modals(sb)
-
-    DASHBOARD_SELECTORS = [
-        'div.server-list', 'div.servers-container', 'div.card',
-        'div.server-card', 'table', 'main', 'section', '#app',
-    ]
-    dashboard_ready = False
-    for sel in DASHBOARD_SELECTORS:
-        try:
-            sb.wait_for_element_present(sel, timeout=3)
-            dashboard_ready = True
-            log(f"✅ 仪表盘已就绪 ({sel})")
-            break
-        except Exception:
-            continue
-
-    if not dashboard_ready:
-        try:
-            body_len = sb.execute_script("return document.body.innerText.length")
-            if body_len and int(body_len) > 100:
-                log("✅ 仪表盘页面有内容，继续执行")
-                dashboard_ready = True
-        except Exception:
-            pass
-
-    if not dashboard_ready:
-        log("仪表盘结构未识别，但继续执行", "WARN")
-
-    time.sleep(2)
-    block_ads_modals(sb)
-
     log("✅ 登录成功并进入仪表盘")
     return True
 
 
-# ====================== 获取服务器列表 ======================
-def get_servers(sb) -> List[str]:
-    log("通过 fetch 请求服务器列表...")
-    try:
-        result = sb.execute_async_script('''
-            var callback = arguments[arguments.length - 1];
-            fetch('/client/api/servers/status', {
-                method: 'GET',
-                headers: { 'Accept': 'application/json' }
-            })
-            .then(function(res) { return res.json(); })
-            .then(function(data) {
-                if (data.servers) {
-                    callback(data.servers.map(function(s) { return s.identifier; }));
-                } else {
-                    callback([]);
-                }
-            })
-            .catch(function(err) { callback([]); });
-        ''')
-        if result and isinstance(result, list):
-            ids = [str(i) for i in result if i]
-            if ids:
-                masked = [mask_server_id(i) for i in ids]
-                log(f"成功获取服务器列表，共 {len(ids)} 台: {masked}")
-                return ids
-    except Exception as e:
-        log(f"fetch 请求失败: {e}", "ERROR")
-
-    try:
-        dom_ids = sb.execute_script('''
-            var cards = document.querySelectorAll(
-                '[data-server-id], .server-card, .server-item'
-            );
-            return Array.from(cards).map(function(el) {
-                return el.getAttribute('data-server-id') || el.id;
-            }).filter(Boolean);
-        ''')
-        if dom_ids:
-            masked = [mask_server_id(i) for i in dom_ids]
-            log(f"从 DOM 提取到服务器，共 {len(dom_ids)} 台: {masked}")
-            return list(dom_ids)
-    except Exception as e:
-        log(f"DOM 提取失败: {e}", "WARN")
-
-    log("未能获取任何服务器标识符", "ERROR")
-    return []
+# ====================== 控制台就绪与电源按钮操作 ======================
+def _wait_console_interactive(sb, timeout: float = 5.0):
+    """动态等待页面主体与按钮渲染完成"""
+    start = time.time()
+    while time.time() - start < timeout:
+        ensure_driver_connected(sb)
+        try:
+            ready = sb.execute_script('''
+                if (document.readyState !== 'complete') return false;
+                return !!(
+                    document.querySelector('button#start-btn, button#restart-btn, [data-action="start"], [data-action="restart"]') ||
+                    document.querySelectorAll('button').length >= 3
+                );
+            ''')
+            if ready:
+                time.sleep(0.3)
+                return
+        except Exception:
+            pass
+        time.sleep(0.4)
 
 
-# ====================== 点击启动按钮辅助函数 ======================
-def try_click_start_button(sb) -> bool:
-    for btn_sel, btn_name in [
+def try_click_power_button(sb, prefer_action: str = "any", identifier: str = "") -> bool:
+    """点击启动或重启按钮 (prefer_action: 'start' | 'restart' | 'any')"""
+    ensure_driver_connected(sb)
+    block_ads_modals(sb)
+
+    start_candidates = [
         ('button#start-btn', 'Start(#start-btn)'),
-        ('button#restart-btn', 'Restart(#restart-btn)'),
         ('[data-action="start"]', 'Start(data-action)'),
+    ]
+    restart_candidates = [
+        ('button#restart-btn', 'Restart(#restart-btn)'),
         ('[data-action="restart"]', 'Restart(data-action)'),
-    ]:
+    ]
+
+    if prefer_action == "restart":
+        ordered = restart_candidates + start_candidates
+    elif prefer_action == "start":
+        ordered = start_candidates + restart_candidates
+    else:
+        ordered = start_candidates + restart_candidates
+
+    for btn_sel, btn_name in ordered:
         try:
             if sb.is_element_visible(btn_sel):
-                sb.click(btn_sel)
-                log(f"✅ 已点击 {btn_name} 按钮")
-                return True
+                is_disabled = sb.execute_script(
+                    f'var b = document.querySelector({json.dumps(btn_sel)}); return !!(b && b.disabled);'
+                )
+                if not is_disabled:
+                    try:
+                        sb.click(btn_sel)
+                    except Exception:
+                        sb.execute_script(
+                            f'var b = document.querySelector({json.dumps(btn_sel)}); if (b) b.click();'
+                        )
+                    log(f"✅ 已点击 {btn_name} 按钮")
+                    return True
         except Exception:
             continue
 
+    ensure_driver_connected(sb)
     try:
-        res = sb.execute_async_script('''
+        res = sb.execute_async_script(f'''
             var done = arguments[arguments.length - 1];
-            var els = Array.from(document.querySelectorAll('button, a, [role="button"]'));
-            var found = null;
+            var prefer = {json.dumps(prefer_action)};
+            var serverId = {json.dumps(identifier)};
+
+            var scope = document;
+            if (serverId) {{
+                var card = document.querySelector('[data-server-id="' + serverId + '"]');
+                if (card) scope = card;
+            }}
+
+            var els = Array.from(scope.querySelectorAll('button, a, [role="button"]'));
+            var startMatches = [];
+            var restartMatches = [];
             var debugBtns = [];
 
-            for (var i = 0; i < els.length; i++) {
+            for (var i = 0; i < els.length; i++) {{
                 var el = els[i];
+                if (el.closest && el.closest('.wisp-start-captcha-modal')) continue;
                 var st = window.getComputedStyle(el);
-                if (el.disabled || st.display === 'none' || st.visibility === 'hidden') continue;
+                if (el.disabled || st.display === 'none' || st.visibility === 'hidden' || (!el.offsetWidth && !el.offsetHeight)) continue;
 
                 var id = (el.id || '').toLowerCase();
                 var cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
                 var txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-                var title = (el.getAttribute('title') || el.getAttribute('aria-label') || el.getAttribute('data-action') || '').toLowerCase();
+                var title = (
+                    el.getAttribute('title') ||
+                    el.getAttribute('aria-label') ||
+                    el.getAttribute('data-action') || ''
+                ).toLowerCase();
                 var html = (el.innerHTML || '').toLowerCase();
 
-                if (el.tagName === 'BUTTON') {
-                    debugBtns.push(el.tagName + '#' + id + '.' + cls.split(' ')[0] + '(' + txt.slice(0, 12) + ')');
-                }
-
-                if (txt === 'skip' || txt === '跳过' || txt.includes('stop') || txt.includes('kill')) continue;
+                if (el.tagName === 'BUTTON') {{
+                    debugBtns.push(el.tagName + '#' + id + '.' + cls.split(' ')[0] + '(' + txt.slice(0, 14) + ')');
+                }}
 
                 if (
-                    id.includes('start') || id.includes('restart') ||
-                    title.includes('start') || title.includes('restart') || title.includes('启动') || title.includes('重启') ||
-                    txt === 'start' || txt === 'restart' || txt === '启动' || txt === '重启' ||
-                    txt.includes('start server') || txt.includes('restart server') ||
-                    html.includes('fa-play') || html.includes('bi-play') ||
-                    (el.tagName === 'BUTTON' && html.includes('<polygon')) ||
-                    (el.tagName === 'BUTTON' && html.includes('m8 5v14l11-7z')) ||
-                    (el.tagName === 'BUTTON' && html.includes('5 3 19 12 5 21'))
-                ) {
-                    el.click();
-                    found = (txt || title || id || 'play-icon-btn');
-                    break;
-                }
-            }
-            done({clicked: !!found, target: found, allButtons: debugBtns.slice(0, 25)});
+                    txt === 'skip' || txt === '跳过' || txt === 'not now' || txt === 'got it' ||
+                    txt.includes('stop') || txt.includes('kill') || txt.includes('watch the film')
+                ) continue;
+
+                var isRestart = (
+                    id.includes('restart') || title.includes('restart') || title.includes('重启') ||
+                    txt === 'restart' || txt === '重启' || txt.includes('restart server')
+                );
+                var isStart = (
+                    (!isRestart) && (
+                        id.includes('start') || title.includes('start') || title.includes('启动') ||
+                        txt === 'start' || txt === '启动' || txt.includes('start server') ||
+                        html.includes('fa-play') || html.includes('bi-play') ||
+                        (el.tagName === 'BUTTON' && html.includes('<polygon')) ||
+                        (el.tagName === 'BUTTON' && html.includes('m8 5v14l11-7z')) ||
+                        (el.tagName === 'BUTTON' && html.includes('5 3 19 12 5 21'))
+                    )
+                );
+
+                if (isRestart) restartMatches.push({{el: el, name: txt || title || id || 'restart-btn'}});
+                else if (isStart) startMatches.push({{el: el, name: txt || title || id || 'start-btn'}});
+            }}
+
+            var pool = (prefer === 'restart')
+                ? restartMatches.concat(startMatches)
+                : startMatches.concat(restartMatches);
+
+            if (pool.length > 0) {{
+                pool[0].el.click();
+                done({{clicked: true, target: pool[0].name, allButtons: debugBtns.slice(0, 20)}});
+            }} else {{
+                done({{clicked: false, target: null, allButtons: debugBtns.slice(0, 20)}});
+            }}
         ''')
         if res and res.get("clicked"):
-            log(f"✅ 已通过 DOM 匹配点击启动按钮: {res.get('target')}")
+            log(f"✅ 已通过 DOM 匹配点击电源按钮: {res.get('target')}")
             return True
         else:
             all_btns = res.get("allButtons", []) if isinstance(res, dict) else []
-            log(f"当前页面可见按钮列表: {all_btns}", "INFO")
+            log(f"当前页面可见可用按钮列表: {all_btns}", "INFO")
     except Exception as e:
-        log(f"查找启动按钮异常: {e}", "WARN")
+        log(f"查找电源按钮异常: {e}", "WARN")
 
     return False
 
 
-# ====================== 重启服务器（完整流程）======================
+def try_click_kill_button(sb, identifier: str) -> bool:
+    """当容器卡在 stopping 时，主动发送强制终止 (Kill) 信号"""
+    safe_id = mask_server_id(identifier)
+    log(f"尝试对卡在 stopping 的服务器发送强制终止 (Kill) 信号: {safe_id}")
+    ensure_driver_connected(sb)
+
+    clicked_dom = False
+    try:
+        res = sb.execute_script('''
+            var els = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+            for (var i = 0; i < els.length; i++) {
+                var el = els[i];
+                var st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden') continue;
+                var id = (el.id || '').toLowerCase();
+                var txt = (el.innerText || el.textContent || '').trim().toLowerCase();
+                var act = (
+                    el.getAttribute('data-action') ||
+                    el.getAttribute('title') ||
+                    el.getAttribute('aria-label') || ''
+                ).toLowerCase();
+
+                if (
+                    id.includes('kill') || act.includes('kill') ||
+                    txt === 'kill' || txt.includes('kill') || txt.includes('force stop') || txt.includes('强制')
+                ) {
+                    if (el.disabled) el.disabled = false;
+                    el.click();
+                    return 'kill-btn:' + (txt || id || act);
+                }
+            }
+            for (var j = 0; j < els.length; j++) {
+                var b = els[j];
+                var bst = window.getComputedStyle(b);
+                if (bst.display === 'none' || bst.visibility === 'hidden') continue;
+                var bid = (b.id || '').toLowerCase();
+                var btxt = (b.innerText || b.textContent || '').trim().toLowerCase();
+                var bact = (b.getAttribute('data-action') || '').toLowerCase();
+                if (bid.includes('stop') || bact === 'stop' || btxt === 'stop') {
+                    if (b.disabled) b.disabled = false;
+                    b.click();
+                    return 'stop-btn:' + (btxt || bid || bact);
+                }
+            }
+            return null;
+        ''')
+        if res:
+            clicked_dom = True
+            log(f"✅ 已触发控制台强制停止按钮 ({res})")
+            time.sleep(0.5)
+            _dismiss_alert_if_present(sb)
+            _accept_confirm_modals(sb)
+    except Exception as e:
+        log(f"DOM 触发 Kill 异常: {e}", "WARN")
+
+    ensure_driver_connected(sb)
+    try:
+        api_sent = sb.execute_async_script(f'''
+            var done = arguments[arguments.length - 1];
+            var sid = {json.dumps(identifier)};
+            var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+            var headers = {{
+                'Accept': 'application/json',
+                'Content-Type': 'application/json'
+            }};
+            if (csrfMeta && csrfMeta.content) {{
+                headers['X-CSRF-TOKEN'] = csrfMeta.content;
+            }}
+            var endpoints = [
+                ['/client/api/servers/' + sid + '/power', {{signal: 'kill', action: 'kill'}}],
+                ['/api/client/servers/' + sid + '/power', {{signal: 'kill'}}]
+            ];
+            Promise.all(endpoints.map(function(ep) {{
+                return fetch(ep[0], {{
+                    method: 'POST',
+                    headers: headers,
+                    body: JSON.stringify(ep[1])
+                }}).then(function(r) {{ return r.ok; }}).catch(function() {{ return false; }});
+            }})).then(function(results) {{
+                done(results.some(Boolean));
+            }});
+        ''')
+        if api_sent:
+            log("✅ 已通过面板 Power API 发送 kill 信号")
+            return True
+    except Exception:
+        pass
+
+    return clicked_dom
+
+
+# ====================== 重启服务器（提速状态机） ======================
 def restart_server(sb, identifier: str) -> bool:
     console_url = CONSOLE_URL_TEMPLATE.format(identifier=identifier)
     safe_id = mask_server_id(identifier)
@@ -939,165 +1365,220 @@ def restart_server(sb, identifier: str) -> bool:
     log(f"重启服务器: {safe_id}")
     log(f"{'─'*40}")
 
-    # ── Step 1: 导航到控制台 ──
     log(f"导航到控制台: {safe_id}")
-    sb.get(console_url)
-    time.sleep(6)
+    safe_open(sb, console_url, reconnect_time=2.5)
+    _wait_console_interactive(sb, timeout=4.0)
     block_ads_modals(sb)
 
-    # ── Step 2: 点击 Start / Restart ──
-    clicked = try_click_start_button(sb)
+    initial_state = get_server_state(sb, identifier)
+    log(f"服务器 {safe_id} 当前初始状态: {initial_state or '未知'}")
 
-    if not clicked:
-        log("等待 4 秒后重试查找控制台启动按钮...")
-        time.sleep(4)
-        block_ads_modals(sb)
-        clicked = try_click_start_button(sb)
+    if initial_state not in ("stopping", "starting"):
+        prefer = "restart" if initial_state == "running" else "start"
+        clicked = try_click_power_button(sb, prefer_action=prefer, identifier=identifier)
 
-    if not clicked:
-        log("控制台未找到启动按钮，返回仪表盘尝试点击 [▷] 快捷启动按钮...")
-        sb.get(DASHBOARD_URL)
-        time.sleep(5)
-        block_ads_modals(sb)
-        clicked = try_click_start_button(sb)
+        if not clicked:
+            time.sleep(2.0)
+            block_ads_modals(sb)
+            clicked = try_click_power_button(sb, prefer_action=prefer, identifier=identifier)
 
-    if not clicked:
-        log("未找到 Start/Restart 按钮", "ERROR")
-        return False
+        if not clicked:
+            log("控制台未找到可用按钮，返回仪表盘尝试点击对应服务器的快捷按钮...")
+            safe_open(sb, DASHBOARD_URL, reconnect_time=2.5)
+            _wait_console_interactive(sb, timeout=4.0)
+            block_ads_modals(sb)
+            clicked = try_click_power_button(sb, prefer_action=prefer, identifier=identifier)
 
-    # 等待页面响应
-    time.sleep(3)
+        if not clicked:
+            log("未找到可用的 Start/Restart 按钮", "ERROR")
+            return False
 
-    # ── Step 3: 处理广告流程 ──
-    log("=== 开始处理广告流程 ===")
-    handle_reward_ad_flow(sb, identifier, console_url)
-    log("=== 广告流程处理完毕 ===")
-
-    # ── Step 4: 确保回到控制台页面 ──
-    time.sleep(2)
-    current_url = sb.get_current_url()
-    if not is_console_url(current_url, identifier) or is_ad_or_reward_url(current_url):
-        log(f"当前不在控制台页面（{current_url[:80]}），重新导航...")
-        sb.get(console_url)
-        time.sleep(5)
-        block_ads_modals(sb)
+        handle_post_power_gates(sb, identifier, console_url, prev_state=initial_state, max_gate_wait=6.0)
     else:
-        log("当前在控制台页面，无需重新导航")
-        block_ads_modals(sb)
+        log(f"服务器已处于过渡状态 ({initial_state})，直接进入状态监控与恢复流程")
 
-    # ── Step 5: 处理 CF Turnstile 验证弹窗 ──
-    log("=== 开始处理 CF Turnstile 验证 ===")
-    cf_result = handle_restart_turnstile_modal(sb, timeout=90)
-    if not cf_result:
-        log("CF Turnstile 验证失败", "WARN")
-    else:
-        log("=== CF Turnstile 验证完成 ===")
-
-    block_ads_modals(sb)
-
-    # ── Step 6: 轮询服务器状态 ──
-    log(f"开始轮询服务器状态（最长 60 秒）: {safe_id}")
-    poll_timeout = 60
-    poll_interval = 5
+    # ── 高频状态机轮询（每 3s 检测一次，正常机器跑完即退，卡 stopping 满 55s 主动强杀） ──
+    log(f"开始轮询服务器状态（最长 {POLL_TIMEOUT_SECONDS} 秒）: {safe_id}")
     start_poll = time.time()
+    deadline = start_poll + POLL_TIMEOUT_SECONDS
 
-    status_script = f'''
-        var callback = arguments[arguments.length - 1];
-        var serverId = {json.dumps(identifier)};
-        fetch('/client/api/servers/status', {{
-            method: 'GET',
-            headers: {{ 'Accept': 'application/json' }}
-        }})
-        .then(function(res) {{ return res.json(); }})
-        .then(function(data) {{
-            var server = data.servers.find(function(s) {{
-                return s.identifier === serverId;
-            }});
-            callback(server ? server.current_state : null);
-        }})
-        .catch(function() {{ callback(null); }});
-    '''
+    stopping_since: Optional[float] = time.time() if initial_state == "stopping" else None
+    kill_threshold = 25.0 if initial_state == "stopping" else 55.0
+    kill_attempts = 0
+    offline_start_attempts = 0
 
-    while time.time() - start_poll < poll_timeout:
-        try:
-            status = sb.execute_async_script(status_script)
-            if status and 'running' in str(status).lower():
-                log(f"✅ 服务器 {safe_id} 状态: {status}，重启成功！")
-                return True
-            log(f"当前状态: {status or '未知'}，{poll_interval}s 后重试...")
-        except Exception as e:
-            log(f"状态检查异常: {e}", "WARN")
-        time.sleep(poll_interval)
+    while time.time() < deadline:
+        status = get_server_state(sb, identifier)
 
-    # 最终检查
-    try:
-        status = sb.execute_async_script(status_script)
-        if status and 'running' in str(status).lower():
-            log(f"✅ 最终检查成功: {safe_id} 状态: {status}")
+        if status and "running" in status:
+            log(f"✅ 服务器 {safe_id} 状态: {status}，重启/续期成功！")
             return True
-        log(f"❌ 轮询超时，最终状态: {status or '未知'}", "ERROR")
-        return False
-    except Exception as e:
-        log(f"最终状态检查失败: {e}", "ERROR")
-        return False
+
+        if status == "stopping":
+            if stopping_since is None:
+                stopping_since = time.time()
+            stop_elapsed = int(time.time() - stopping_since)
+            log(f"当前状态: stopping（已持续 {stop_elapsed}s），{POLL_INTERVAL_SECONDS}s 后重试...")
+
+            if stop_elapsed >= kill_threshold and kill_attempts == 0:
+                log(f"⚠️ stopping 已达 {stop_elapsed}s，主动触发强制终止 (Kill)...", "WARN")
+                if not is_console_url(safe_get_current_url(sb), identifier):
+                    safe_open(sb, console_url, reconnect_time=2.5)
+                    _wait_console_interactive(sb, timeout=4.0)
+                block_ads_modals(sb)
+                try_click_kill_button(sb, identifier)
+                kill_attempts += 1
+            elif stop_elapsed >= (kill_threshold + 30) and kill_attempts == 1:
+                log("⚠️ stopping 仍未结束，刷新控制台再次发送 Kill...", "WARN")
+                safe_open(sb, console_url, reconnect_time=2.5)
+                _wait_console_interactive(sb, timeout=4.0)
+                block_ads_modals(sb)
+                try_click_kill_button(sb, identifier)
+                kill_attempts += 1
+
+        elif status in ("offline", "stopped"):
+            stopping_since = None
+            if offline_start_attempts < 2:
+                offline_start_attempts += 1
+                log(f"ℹ️ 服务器状态为 {status}，立即执行第 {offline_start_attempts} 次 Start 拉起...")
+                if not is_console_url(safe_get_current_url(sb), identifier):
+                    safe_open(sb, console_url, reconnect_time=2.5)
+                    _wait_console_interactive(sb, timeout=4.0)
+                else:
+                    time.sleep(1.5)
+                block_ads_modals(sb)
+
+                started = try_click_power_button(sb, prefer_action="start", identifier=identifier)
+                if not started:
+                    safe_open(sb, console_url, reconnect_time=2.5)
+                    _wait_console_interactive(sb, timeout=4.0)
+                    block_ads_modals(sb)
+                    started = try_click_power_button(sb, prefer_action="start", identifier=identifier)
+
+                if started:
+                    handle_post_power_gates(sb, identifier, console_url, prev_state="offline", max_gate_wait=6.0)
+                    deadline = max(deadline, time.time() + 60)
+            else:
+                log(f"当前状态: {status}，{POLL_INTERVAL_SECONDS}s 后重试...")
+
+        else:
+            stopping_since = None
+            if status == "starting" and (deadline - time.time() < 20):
+                deadline = min(start_poll + POLL_TIMEOUT_SECONDS + 35, time.time() + 30)
+            log(f"当前状态: {status or '未知'}，{POLL_INTERVAL_SECONDS}s 后重试...")
+
+        time.sleep(POLL_INTERVAL_SECONDS)
+
+    final_status = get_server_state(sb, identifier)
+    if final_status and "running" in final_status:
+        log(f"✅ 最终检查成功: {safe_id} 状态: {final_status}")
+        return True
+
+    log(f"❌ 轮询超时，最终状态: {final_status or '未知'}", "ERROR")
+    return False
 
 
 # ====================== 账号处理 ======================
-def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat: str):
+def process_account(
+    idx: int,
+    email: str,
+    password: str,
+    tg_token: str,
+    tg_chat: str,
+    initial_runner_ip: str = ""
+):
     log(f"{'='*50}")
     log(f"开始处理账号 {idx} | {mask_email(email)}")
     log(f"{'='*50}")
 
-    user_data_dir = tempfile.mkdtemp(prefix=f"wisp_usr_{idx}_")
-    with SB(uc=True, test=True, locale="en", headed=False,
+    use_xvfb = _can_use_xvfb()
+    if use_xvfb:
+        log("启用虚拟显示器 (Xvfb) GUI 模式")
+
+    last_fail_shot = ""
+
+    for attempt in range(1, MAX_LOGIN_ATTEMPTS + 1):
+        if attempt > 1:
+            log(f"🔄 账号 {idx} 第 {attempt}/{MAX_LOGIN_ATTEMPTS} 次登录重试，立即更换 WARP IP...", "WARN")
+            restart_warp(avoid_ip=initial_runner_ip)
+
+        user_data_dir = tempfile.mkdtemp(prefix=f"wisp_usr_{idx}_try{attempt}_")
+        sb_kwargs = dict(
+            uc=True,
+            test=True,
+            locale="en",
             user_data_dir=user_data_dir,
-            chromium_arg="--disable-blink-features=AutomationControlled") as sb:
+            chromium_arg="--disable-blink-features=AutomationControlled",
+        )
+        if use_xvfb:
+            sb_kwargs["xvfb"] = True
+        else:
+            sb_kwargs["headed"] = False
+
         try:
-            if not login(sb, email, password):
-                screenshot = take_screenshot(sb, idx, "login-fail")
-                send_tg_photo(tg_token, tg_chat, screenshot,
-                              f"❌ 登录失败\n账号: {mask_email(email)}\n\nWispbyte Auto Restart")
-                return
+            with SB(**sb_kwargs) as sb:
+                if not login(sb, email, password):
+                    last_fail_shot = take_screenshot(sb, idx, f"login-fail-try{attempt}")
+                    if attempt < MAX_LOGIN_ATTEMPTS:
+                        continue
+                    send_tg_photo(
+                        tg_token,
+                        tg_chat,
+                        last_fail_shot,
+                        f"❌ 登录失败（已重试 {MAX_LOGIN_ATTEMPTS} 次）\n账号: {mask_email(email)}\n\nWispbyte Auto Restart"
+                    )
+                    return
 
-            servers = get_servers(sb)
-            if not servers:
-                screenshot = take_screenshot(sb, idx, "no-server")
-                send_tg_photo(tg_token, tg_chat, screenshot,
-                              f"❌ 未找到服务器\n账号: {mask_email(email)}\n\nWispbyte Auto Restart")
-                return
+                servers = get_servers(sb)
+                if not servers:
+                    screenshot = take_screenshot(sb, idx, "no-server")
+                    send_tg_photo(
+                        tg_token,
+                        tg_chat,
+                        screenshot,
+                        f"❌ 未找到服务器\n账号: {mask_email(email)}\n\nWispbyte Auto Restart"
+                    )
+                    return
 
-            for si, server_id in enumerate(servers, start=1):
-                success = restart_server(sb, server_id)
-                suffix = f"done-{si}" if len(servers) > 1 else "done"
-                screenshot = take_screenshot(sb, idx, suffix)
-                status_icon = "✅" if success else "❌"
-                status_text = "重启成功" if success else "重启失败"
-                caption = (
-                    f"{status_icon} {status_text}\n\n"
-                    f"账号: {mask_email(email)}\n"
-                    f"服务器: {server_id}\n\n"
-                    f"Wispbyte Auto Restart"
-                )
-                send_tg_photo(tg_token, tg_chat, screenshot, caption)
+                for si, server_id in enumerate(servers, start=1):
+                    success = restart_server(sb, server_id)
+                    suffix = f"done-{si}" if len(servers) > 1 else "done"
+                    screenshot = take_screenshot(sb, idx, suffix)
+                    status_icon = "✅" if success else "❌"
+                    status_text = "重启成功" if success else "重启失败"
+                    caption = (
+                        f"{status_icon} {status_text}\n\n"
+                        f"账号: {mask_email(email)}\n"
+                        f"服务器: {server_id}\n\n"
+                        f"Wispbyte Auto Restart"
+                    )
+                    send_tg_photo(tg_token, tg_chat, screenshot, caption)
+                return
 
         except Exception as e:
-            log(f"账号 {idx} 处理异常: {e}", "ERROR")
-            screenshot = take_screenshot(sb, idx, "exception")
-            send_tg_photo(tg_token, tg_chat, screenshot,
-                          f"❌ 脚本异常\n账号: {mask_email(email)}\n信息: {str(e)[:200]}\n\nWispbyte Auto Restart")
+            log(f"账号 {idx} 第 {attempt} 次执行异常: {e}", "ERROR")
+            if attempt >= MAX_LOGIN_ATTEMPTS:
+                send_tg_photo(
+                    tg_token,
+                    tg_chat,
+                    last_fail_shot,
+                    f"❌ 脚本异常\n账号: {mask_email(email)}\n信息: {str(e)[:200]}\n\nWispbyte Auto Restart"
+                )
+        finally:
+            shutil.rmtree(user_data_dir, ignore_errors=True)
 
 
 # ====================== 账号加载 ======================
 def load_accounts() -> List[Tuple[str, str]]:
     accounts = []
-    for i in range(1, 6):
+    for i in range(1, 11):
         raw = os.environ.get(f"WISPBYTE_{i}")
         if not raw:
             continue
         parts = raw.split("-----")
         if len(parts) >= 2:
             email = parts[0].strip()
-            password = parts[1].strip()
+            password = "-----".join(parts[1:]).strip()
             if email and password:
                 accounts.append((email, password))
                 log(f"加载账号 WISPBYTE_{i}: {mask_email(email)}")
@@ -1159,16 +1640,26 @@ def main():
             sys.exit(1)
         log(f"指定运行账号: {[mask_email(e) for _, e, _ in selected]}")
     else:
-        selected = [(idx, email, password)
-                    for idx, (email, password) in enumerate(all_accounts, start=1)]
+        selected = [
+            (idx, email, password)
+            for idx, (email, password) in enumerate(all_accounts, start=1)
+        ]
         log("未指定账号，运行全部账号")
 
-    for run_order, (idx, email, password) in enumerate(selected):
-        if run_order > 0:
-            restart_warp()
-        process_account(idx, email, password, tg_token, tg_chat)
-        if run_order < len(selected) - 1:
-            time.sleep(5)
+    initial_runner_ip = get_current_ip(timeout=4)
+    if initial_runner_ip:
+        log(f"Runner 初始原生 IP: {initial_runner_ip}")
+
+    for idx, email, password in selected:
+        restart_warp(avoid_ip=initial_runner_ip)
+        process_account(
+            idx,
+            email,
+            password,
+            tg_token,
+            tg_chat,
+            initial_runner_ip=initial_runner_ip
+        )
 
     log("所有账号处理完毕")
 
