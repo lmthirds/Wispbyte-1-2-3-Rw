@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '20 3 */5 * *'  # 每 5 天在 UTC 时间 03:20 执行一次
   workflow_dispatch:
+    inputs:
+      accounts:
+        description: '指定运行的邮箱（多个用英文逗号分隔，留空运行全部）'
+        required: false
+        default: ''
 
 jobs:
   run-script:
@@ -18,28 +23,30 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Google Chrome
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y wget curl unzip
-          wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-          sudo apt-get install -y ./google-chrome-stable_current_amd64.deb
-          rm -f google-chrome-stable_current_amd64.deb
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-wispbyte-${{ hashFiles('.github/workflows/main.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-wispbyte-
 
-      - name: Install Dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install seleniumbase requests
-
-      - name: Install WARP
+      - name: Install Chrome, Xvfb & Cloudflare WARP
         run: |
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
           sudo apt-get update
-          sudo apt-get install -y cloudflare-warp
+          sudo apt-get install -y --no-install-recommends ./google-chrome-stable_current_amd64.deb cloudflare-warp xvfb xauth python3-tk scrot unzip
+          rm -f google-chrome-stable_current_amd64.deb
+
+      - name: Install Python Dependencies
+        run: |
+          pip install seleniumbase requests pyautogui
 
       - name: Run Python script
         env:
+          INPUT_ACCOUNTS: ${{ github.event.inputs.accounts }}
           USERNAMES: ${{ secrets.USERNAMES }}
           PASSWORDS: ${{ secrets.PASSWORDS }}
           WISPBYTE_1: ${{ secrets.WISPBYTE_1 }}
@@ -51,10 +58,10 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python scripts/main.py
 
-      - name: Upload Artifacts on Failure
-        if: failure()
+      - name: Upload Screenshots Artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: error-screenshots
+          name: run-screenshots
           path: output/screenshots/*.png
           if-no-files-found: ignore
