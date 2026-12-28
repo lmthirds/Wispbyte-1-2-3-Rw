@@ -274,8 +274,7 @@ def restart_warp(avoid_ip: str = "") -> bool:
             log(f"WARP 连接后仍为原生 IP ({new_ip})，继续尝试执行", "WARN")
             return False
         if not check_turnstile_reachable(timeout=5):
-            log(f"WARP 新 IP ({new_ip}) 无法连通 challenges.cloudflare.com，断开 WARP 改用默认网络...", "WARN")
-            disconnect_warp()
+            log(f"WARP 新 IP ({new_ip}) 无法连通 challenges.cloudflare.com，继续尝试执行", "WARN")
             return False
         log(f"✅ WARP 重连成功，新 IP: {new_ip}（Turnstile 连通正常）")
         return True
@@ -371,45 +370,8 @@ def check_turnstile_solved(sb) -> bool:
         return False
 
 
-def _is_turnstile_iframe_present(sb) -> bool:
-    """检查 Turnstile iframe 是否已渲染到页面中"""
-    ensure_driver_connected(sb)
-    try:
-        return bool(sb.execute_script('''
-            var iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
-            if (!iframe) return false;
-            var rect = iframe.getBoundingClientRect();
-            return rect.width > 10 && rect.height > 10;
-        '''))
-    except Exception:
-        return False
-
-
-def _has_visible_turnstile_error(sb) -> bool:
-    """检测登录页是否已弹出可见的 Turnstile 加载失败提示（兼容弯引号与嵌套标签）"""
-    ensure_driver_connected(sb)
-    try:
-        return bool(sb.execute_script('''
-            var bodyTxt = (document.body ? (document.body.innerText || '') : '')
-                .toLowerCase()
-                .replace(/[\\u2018\\u2019]/g, "'");
-            var keywords = [
-                "human check couldn't load",
-                "human check could not load",
-                "turn off blockers or extensions",
-                "challenges.cloudflare.com and reload"
-            ];
-            for (var j = 0; j < keywords.length; j++) {
-                if (bodyTxt.indexOf(keywords[j]) !== -1) return true;
-            }
-            return false;
-        '''))
-    except Exception:
-        return False
-
-
 def _center_turnstile_widget(sb):
-    """将 Turnstile 容器滚动到视口中央并移出输入框焦点"""
+    """将 Turnstile 容器滚动到视口中央并移出输入框焦点（兼容 Closed Shadow DOM）"""
     ensure_driver_connected(sb)
     try:
         sb.execute_script('''
@@ -417,10 +379,11 @@ def _center_turnstile_widget(sb):
                 document.activeElement.blur();
             }
             var target = document.querySelector(
-                '.wisp-start-captcha-modal iframe[src*="challenges.cloudflare.com"], ' +
                 '.wisp-start-captcha-modal .cf-turnstile, ' +
-                'iframe[src*="challenges.cloudflare.com"], ' +
-                '.cf-turnstile'
+                '.wisp-start-captcha-modal [data-sitekey], ' +
+                '.cf-turnstile, ' +
+                '[data-sitekey], ' +
+                'input[name="cf-turnstile-response"]'
             );
             if (target && target.scrollIntoView) {
                 target.scrollIntoView({block: 'center', inline: 'center'});
@@ -430,51 +393,40 @@ def _center_turnstile_widget(sb):
         pass
 
 
-def wait_for_turnstile_success(sb, timeout: int = 30) -> bool:
-    """等待 Turnstile 渲染并点击验证；仅在无 iframe 且出现加载报错时提前终止"""
+def wait_for_turnstile_success(sb, timeout: int = 35) -> bool:
+    """
+    点击登录页 Turnstile 并静默等待校验完成：
+    - 避免在校验期间高频执行 JS/CDP 轮询触发风控
+    - 不因 Wispbyte 前端的超时黄字提前打断
+    """
     log("等待 Turnstile 验证...")
     _center_turnstile_widget(sb)
+    time.sleep(2.0)
 
     start = time.time()
-    last_click = 0.0
-    error_hits = 0
+    max_clicks = 4
+    clicks = 0
 
     while time.time() - start < timeout:
         if check_turnstile_solved(sb):
             log("✅ Turnstile 验证成功")
             return True
 
-        iframe_ready = _is_turnstile_iframe_present(sb)
-
-        # 只有 iframe 确实没加载出来 + 出现黄字提示，才判定为加载失败并提前终止
-        if (not iframe_ready) and _has_visible_turnstile_error(sb):
-            error_hits += 1
-            if error_hits >= 3:
-                log("❌ Turnstile 未渲染且出现加载失败提示，提前终止", "WARN")
-                return False
-        else:
-            error_hits = 0
-
-        now = time.time()
-        should_click = (
-            (iframe_ready and (last_click == 0.0 and now - start >= 1.5)) or
-            (iframe_ready and (last_click > 0.0 and now - last_click >= 4.5)) or
-            (not iframe_ready and last_click == 0.0 and now - start >= 6.0)
-        )
-
-        if should_click:
+        if clicks < max_clicks:
             _center_turnstile_widget(sb)
             try:
+                clicks += 1
+                log(f"点击 Turnstile (第 {clicks}/{max_clicks} 次)")
                 sb.uc_gui_click_captcha()
+                # 点击后静默等待 5 秒，让 Cloudflare 在无 CDP 干扰下完成校验
+                time.sleep(5.0)
                 ensure_driver_connected(sb)
-                last_click = time.time()
-                log("点击 Turnstile")
             except Exception as e:
-                ensure_driver_connected(sb)
-                last_click = time.time()
                 log(f"点击 Turnstile 异常: {e}", "WARN")
-
-        time.sleep(0.5)
+                time.sleep(3.0)
+                ensure_driver_connected(sb)
+        else:
+            time.sleep(1.5)
 
     if check_turnstile_solved(sb):
         log("✅ Turnstile 验证成功")
@@ -552,10 +504,11 @@ def handle_restart_turnstile_modal(sb, wait_appear: float = 4.0, timeout: int = 
                 return True
 
             now = time.time()
-            if now - last_click >= 4.0:
+            if now - last_click >= 5.5:
                 _center_turnstile_widget(sb)
                 try:
                     sb.uc_gui_click_captcha()
+                    time.sleep(4.5)
                     ensure_driver_connected(sb)
                     last_click = time.time()
                     log("CF弹窗内点击 Turnstile (uc_gui)")
@@ -578,7 +531,7 @@ def handle_restart_turnstile_modal(sb, wait_appear: float = 4.0, timeout: int = 
         except Exception as e:
             log(f"CF Turnstile 弹窗处理异常: {e}", "WARN")
 
-        time.sleep(0.5)
+        time.sleep(0.8)
 
     if not is_start_captcha_modal_visible(sb) or check_turnstile_solved(sb):
         return True
@@ -1102,49 +1055,43 @@ def login(sb, email: str, password: str) -> bool:
         'input[autocomplete="current-password"]',
     ]
 
-    pwd_sel = None
-    for page_reload in range(2):
-        log("访问登录页..." if page_reload == 0 else "重新加载登录页以重试 Turnstile...")
+    log("访问登录页...")
+    safe_open(sb, LOGIN_URL, reconnect_time=5.0)
+
+    if "/dashboard" in safe_get_current_url(sb):
+        log("✅ 当前会话已处于仪表盘")
+        block_ads_modals(sb)
+        return True
+
+    email_sel = _find_visible_selector(sb, EMAIL_SELECTORS, timeout=12.0)
+    if not email_sel:
+        log("首次加载未出现登录框，重连一次...", "WARN")
         safe_open(sb, LOGIN_URL, reconnect_time=5.0)
+        email_sel = _find_visible_selector(sb, EMAIL_SELECTORS, timeout=10.0)
 
-        if "/dashboard" in safe_get_current_url(sb):
-            log("✅ 当前会话已处于仪表盘")
-            block_ads_modals(sb)
-            return True
-
-        email_sel = _find_visible_selector(sb, EMAIL_SELECTORS, timeout=12.0)
-        if not email_sel:
-            log("未找到邮箱输入框", "ERROR")
-            continue
-
-        pwd_sel = _find_visible_selector(sb, PASSWORD_SELECTORS, timeout=6.0)
-        if not pwd_sel:
-            log("未找到密码输入框", "ERROR")
-            continue
-
-        log(f"✅ 找到登录表单 (email={email_sel}, password={pwd_sel})")
-        sb.clear(email_sel)
-        sb.type(email_sel, email)
-        time.sleep(0.2)
-        sb.clear(pwd_sel)
-        sb.type(pwd_sel, password)
-        time.sleep(0.3)
-
-        if wait_for_turnstile_success(sb, timeout=30):
-            break
-
-        if page_reload == 0 and (not _is_turnstile_iframe_present(sb)) and _has_visible_turnstile_error(sb):
-            log("Turnstile 未渲染，尝试页内刷新一次...", "WARN")
-            continue
-
-        log("当前 IP 登录页 Turnstile 未通过", "WARN")
+    if not email_sel:
+        log("未找到邮箱输入框", "ERROR")
         return False
-    else:
-        log("登录页 Turnstile 重载后仍未通过", "WARN")
+
+    pwd_sel = _find_visible_selector(sb, PASSWORD_SELECTORS, timeout=6.0)
+    if not pwd_sel:
+        log("未找到密码输入框", "ERROR")
+        return False
+
+    log(f"✅ 找到登录表单 (email={email_sel}, password={pwd_sel})")
+    sb.clear(email_sel)
+    sb.type(email_sel, email)
+    time.sleep(0.2)
+    sb.clear(pwd_sel)
+    sb.type(pwd_sel, password)
+    time.sleep(0.3)
+
+    if not wait_for_turnstile_success(sb, timeout=35):
+        log("当前 IP 登录页 Turnstile 未通过", "WARN")
         return False
 
     log("提交登录...")
-    if not _click_login_submit(sb, pwd_sel or 'input[type="password"]'):
+    if not _click_login_submit(sb, pwd_sel):
         log("提交登录按钮点击失败", "WARN")
         return False
 
@@ -1544,10 +1491,7 @@ def process_account(
     last_fail_shot = ""
 
     for attempt in range(1, MAX_LOGIN_ATTEMPTS + 1):
-        if attempt == MAX_LOGIN_ATTEMPTS:
-            log(f"🔄 账号 {idx} 第 {attempt}/{MAX_LOGIN_ATTEMPTS} 次登录重试，断开 WARP 改用默认直连网络兜底...", "WARN")
-            disconnect_warp()
-        elif attempt > 1:
+        if attempt > 1:
             log(f"🔄 账号 {idx} 第 {attempt}/{MAX_LOGIN_ATTEMPTS} 次登录重试，立即更换 WARP IP...", "WARN")
             restart_warp(avoid_ip=initial_runner_ip)
 
