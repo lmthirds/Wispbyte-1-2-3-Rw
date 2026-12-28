@@ -23,6 +23,9 @@ CONSOLE_URL_TEMPLATE = "https://wispbyte.com/client/servers/{identifier}/console
 REWARD_VIDEO_URL = "https://wispbyte.com/client/reward-video"
 TURNSTILE_API_URL = "https://challenges.cloudflare.com/turnstile/v0/api.js"
 
+WARP_PROXY_PORT = 40000
+WARP_PROXY_URL = f"socks5://127.0.0.1:{WARP_PROXY_PORT}"
+
 MAX_LOGIN_ATTEMPTS = 3
 POLL_TIMEOUT_SECONDS = 150
 POLL_INTERVAL_SECONDS = 3
@@ -113,6 +116,7 @@ def ensure_driver_connected(sb) -> bool:
         return True
     except Exception:
         for reconnect_fn in (
+            getattr(sb, "reconnect", None),
             getattr(sb, "connect", None),
             getattr(sb.driver, "connect", None),
         ):
@@ -140,10 +144,7 @@ def safe_get_current_url(sb) -> str:
 
 
 def safe_open(sb, url: str, reconnect_time: float = 2.5):
-    """
-    在 UC + Xvfb 模式下安全导航到目标 URL，并强制重连 chromedriver。
-    替代会导致 chromedriver 断连不重连的 sb.get(url)。
-    """
+    """在 UC + Xvfb 模式下安全导航到目标 URL，并强制重连 chromedriver"""
     try:
         sb.uc_open_with_reconnect(url, reconnect_time=reconnect_time)
     except Exception as e:
@@ -157,8 +158,25 @@ def safe_open(sb, url: str, reconnect_time: float = 2.5):
     ensure_driver_connected(sb)
 
 
-def get_current_ip(timeout: int = 4) -> str:
-    """快速获取当前出口公网 IP"""
+def get_current_ip(timeout: int = 4, use_proxy: bool = False) -> str:
+    """快速获取当前出口公网 IP（支持检测 WARP SOCKS5 代理出口）"""
+    if use_proxy:
+        for api in ("https://api.ipify.org", "https://icanhazip.com"):
+            try:
+                res = subprocess.run(
+                    ["curl", "-fsS", "--max-time", str(timeout), "-x", f"socks5h://127.0.0.1:{WARP_PROXY_PORT}", api],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=timeout + 2,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    return res.stdout.strip()
+            except Exception:
+                continue
+        return ""
+
     for api in ("https://api.ipify.org", "https://icanhazip.com", "https://ifconfig.me/ip"):
         try:
             resp = requests.get(api, timeout=timeout)
@@ -169,11 +187,18 @@ def get_current_ip(timeout: int = 4) -> str:
     return ""
 
 
-def check_turnstile_reachable(timeout: int = 5) -> bool:
-    """检测当前网络能否正常拉取 Cloudflare Turnstile 脚本"""
+def check_turnstile_via_proxy(timeout: int = 5) -> bool:
+    """通过 curl 检测 WARP SOCKS5 代理能否正常拉取 Turnstile 脚本"""
     try:
-        resp = requests.get(TURNSTILE_API_URL, timeout=timeout)
-        return resp.status_code == 200 and len(resp.text) > 100
+        res = subprocess.run(
+            ["curl", "-fsS", "--max-time", str(timeout), "-x", f"socks5h://127.0.0.1:{WARP_PROXY_PORT}", TURNSTILE_API_URL],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout + 2,
+            check=False,
+        )
+        return res.returncode == 0 and len(res.stdout) > 100
     except Exception:
         return False
 
@@ -219,26 +244,17 @@ def _safe_warp_cmd(args: List[str], timeout: int = 10) -> bool:
         return False
 
 
-def disconnect_warp():
-    """断开 WARP，恢复 Runner 默认直连网络"""
-    log("正在断开 WARP，切换回默认直连网络...")
+def restart_warp_proxy(avoid_ip: str = "") -> Optional[str]:
+    """
+    以本地 SOCKS5 代理模式启动/重置 WARP（避免全局 TUN 网卡干扰 Chrome 加载 Turnstile）。
+    成功返回代理地址 'socks5://127.0.0.1:40000'，失败返回 None（回退直连）。
+    """
+    log("正在以 SOCKS5 代理模式重置 WARP...")
     _safe_warp_cmd(["disconnect"], timeout=8)
-    time.sleep(1.5)
-    ip = get_current_ip(timeout=4) or "未知"
-    log(f"已切换至默认网络，当前 IP: {ip}")
-
-
-def restart_warp(avoid_ip: str = "") -> bool:
-    """快速重置并连接 WARP，并验证 Turnstile 域名可达性"""
-    log("正在连接/重置 WARP 以更换出口 IP...")
-    old_ip = get_current_ip(timeout=3) or "未知"
-    log(f"当前 IP: {old_ip}")
-
-    _safe_warp_cmd(["disconnect"], timeout=8)
-    time.sleep(0.5)
+    time.sleep(0.4)
 
     _safe_warp_cmd(["registration", "delete"], timeout=8)
-    time.sleep(0.5)
+    time.sleep(0.4)
 
     if not _safe_warp_cmd(["registration", "new"], timeout=12):
         log("注册新 WARP 节点失败，尝试重启 warp-svc 服务...", "WARN")
@@ -255,47 +271,50 @@ def restart_warp(avoid_ip: str = "") -> bool:
         except Exception:
             pass
 
-    time.sleep(0.5)
+    _safe_warp_cmd(["mode", "proxy"], timeout=8)
+    _safe_warp_cmd(["proxy", "port", str(WARP_PROXY_PORT)], timeout=8)
+    time.sleep(0.3)
     _safe_warp_cmd(["connect"], timeout=10)
 
     new_ip = ""
-    for wait_round in range(6):
+    for _ in range(6):
         time.sleep(1.5)
-        ip = get_current_ip(timeout=3)
+        ip = get_current_ip(timeout=4, use_proxy=True)
         if ip:
             new_ip = ip
             if not avoid_ip or new_ip != avoid_ip:
                 break
-            if wait_round == 2:
-                _safe_warp_cmd(["connect"], timeout=8)
 
-    if new_ip:
-        if avoid_ip and new_ip == avoid_ip:
-            log(f"WARP 连接后仍为原生 IP ({new_ip})，继续尝试执行", "WARN")
-            return False
-        if not check_turnstile_reachable(timeout=5):
-            log(f"WARP 新 IP ({new_ip}) 无法连通 challenges.cloudflare.com，继续尝试执行", "WARN")
-            return False
-        log(f"✅ WARP 重连成功，新 IP: {new_ip}（Turnstile 连通正常）")
-        return True
+    if new_ip and check_turnstile_via_proxy(timeout=5):
+        log(f"✅ WARP SOCKS5 代理就绪 ({WARP_PROXY_URL})，出口 IP: {new_ip}")
+        return WARP_PROXY_URL
 
-    log("WARP 连接后网络不可达，断开 WARP 恢复默认网络继续执行...", "WARN")
-    disconnect_warp()
-    return False
+    log("WARP SOCKS5 代理不可用或无法连通 Turnstile，本次回退直连模式", "WARN")
+    _safe_warp_cmd(["disconnect"], timeout=8)
+    return None
 
 
 def take_screenshot(sb, account_index: int, suffix: str) -> str:
-    ensure_driver_connected(sb)
     timestamp = datetime.now().strftime("%H%M%S")
     filename = f"acc{account_index}-{suffix}-{timestamp}.png"
     filepath = str(OUTPUT_DIR / filename)
     try:
-        sb.save_screenshot(filepath)
+        if hasattr(sb, "cdp") and sb.is_cdp_swap_needed():
+            sb.cdp.save_screenshot(filepath)
+        else:
+            ensure_driver_connected(sb)
+            sb.save_screenshot(filepath)
         log(f"📸 截图保存: {filepath}")
         return filepath
-    except Exception as e:
-        log(f"截图失败: {e}", "WARN")
-        return ""
+    except Exception:
+        try:
+            ensure_driver_connected(sb)
+            sb.save_screenshot(filepath)
+            log(f"📸 截图保存: {filepath}")
+            return filepath
+        except Exception as e:
+            log(f"截图失败: {e}", "WARN")
+            return ""
 
 
 # ====================== 广告弹窗、宣传弹窗与停机通知遮罩清理 ======================
@@ -353,7 +372,7 @@ def block_ads_modals(sb):
 
 # ====================== Turnstile 处理 ======================
 def check_turnstile_solved(sb) -> bool:
-    """检查当前页面/弹窗中的 Turnstile 是否已完成"""
+    """检查当前页面/弹窗中的 Turnstile 是否已完成（标准 WebDriver 模式）"""
     ensure_driver_connected(sb)
     try:
         return bool(sb.execute_script('''
@@ -370,8 +389,88 @@ def check_turnstile_solved(sb) -> bool:
         return False
 
 
+def _cdp_check_turnstile_solved(sb) -> bool:
+    """在 CDP Mode 下检查 Turnstile 是否已通过（不重连 chromedriver）"""
+    try:
+        return bool(sb.cdp.evaluate('''
+            (() => {
+                const inputs = document.querySelectorAll('input[name="cf-turnstile-response"]');
+                for (const inp of inputs) {
+                    if (inp.value && inp.value.length > 20) return true;
+                }
+                const iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+                if (iframe && iframe.getAttribute("data-state") === "solved") return true;
+                const success = document.getElementById('success');
+                return !!(success && getComputedStyle(success).display !== 'none');
+            })()
+        '''))
+    except Exception:
+        return False
+
+
+def _cdp_center_turnstile(sb):
+    """在 CDP Mode 下将 Turnstile 区域滚至视口中央"""
+    try:
+        sb.cdp.evaluate('''
+            (() => {
+                if (document.activeElement && document.activeElement.blur) {
+                    document.activeElement.blur();
+                }
+                const target = document.querySelector(
+                    '.cf-turnstile, [data-sitekey], input[name="cf-turnstile-response"]'
+                );
+                if (target && target.scrollIntoView) {
+                    target.scrollIntoView({block: 'center', inline: 'center'});
+                }
+            })()
+        ''')
+    except Exception:
+        pass
+
+
+def _cdp_wait_and_solve_turnstile(sb, timeout: int = 36) -> bool:
+    """在 CDP Mode 下处理登录页 Turnstile，点击后静默等待校验完成"""
+    log("等待 Turnstile 验证 (CDP Mode)...")
+    _cdp_center_turnstile(sb)
+    time.sleep(2.5)
+
+    start = time.time()
+    max_clicks = 4
+    clicks = 0
+
+    while time.time() - start < timeout:
+        if _cdp_check_turnstile_solved(sb):
+            log("✅ Turnstile 验证成功 (CDP Mode)")
+            return True
+
+        if clicks < max_clicks:
+            _cdp_center_turnstile(sb)
+            clicks += 1
+            log(f"触发 Turnstile 验证 (CDP 第 {clicks}/{max_clicks} 次)")
+            try:
+                if hasattr(sb.cdp, "solve_captcha"):
+                    sb.cdp.solve_captcha()
+                elif hasattr(sb.cdp, "gui_click_captcha"):
+                    sb.cdp.gui_click_captcha()
+                else:
+                    sb.uc_gui_click_captcha()
+            except Exception as e:
+                log(f"CDP 点击 Turnstile 异常: {e}", "WARN")
+            # 静默等待 5 秒让 Cloudflare 完成后台校验
+            time.sleep(5.0)
+        else:
+            time.sleep(1.5)
+
+    if _cdp_check_turnstile_solved(sb):
+        log("✅ Turnstile 验证成功 (CDP Mode)")
+        return True
+
+    log("⏰ Turnstile 验证超时 (CDP Mode)", "WARN")
+    return False
+
+
 def _center_turnstile_widget(sb):
-    """将 Turnstile 容器滚动到视口中央并移出输入框焦点（兼容 Closed Shadow DOM）"""
+    """将 Turnstile 容器滚动到视口中央并移出输入框焦点"""
     ensure_driver_connected(sb)
     try:
         sb.execute_script('''
@@ -391,49 +490,6 @@ def _center_turnstile_widget(sb):
         ''')
     except Exception:
         pass
-
-
-def wait_for_turnstile_success(sb, timeout: int = 35) -> bool:
-    """
-    点击登录页 Turnstile 并静默等待校验完成：
-    - 避免在校验期间高频执行 JS/CDP 轮询触发风控
-    - 不因 Wispbyte 前端的超时黄字提前打断
-    """
-    log("等待 Turnstile 验证...")
-    _center_turnstile_widget(sb)
-    time.sleep(2.0)
-
-    start = time.time()
-    max_clicks = 4
-    clicks = 0
-
-    while time.time() - start < timeout:
-        if check_turnstile_solved(sb):
-            log("✅ Turnstile 验证成功")
-            return True
-
-        if clicks < max_clicks:
-            _center_turnstile_widget(sb)
-            try:
-                clicks += 1
-                log(f"点击 Turnstile (第 {clicks}/{max_clicks} 次)")
-                sb.uc_gui_click_captcha()
-                # 点击后静默等待 5 秒，让 Cloudflare 在无 CDP 干扰下完成校验
-                time.sleep(5.0)
-                ensure_driver_connected(sb)
-            except Exception as e:
-                log(f"点击 Turnstile 异常: {e}", "WARN")
-                time.sleep(3.0)
-                ensure_driver_connected(sb)
-        else:
-            time.sleep(1.5)
-
-    if check_turnstile_solved(sb):
-        log("✅ Turnstile 验证成功")
-        return True
-
-    log("⏰ Turnstile 验证超时", "WARN")
-    return False
 
 
 def is_start_captcha_modal_visible(sb) -> bool:
@@ -538,6 +594,153 @@ def handle_restart_turnstile_modal(sb, wait_appear: float = 4.0, timeout: int = 
 
     log("CF Turnstile 弹窗处理超时", "WARN")
     return False
+
+
+# ====================== 登录流程 (CDP Mode) ======================
+def _cdp_find_visible_selector(sb, selectors: List[str], timeout: float = 12.0) -> Optional[str]:
+    start = time.time()
+    while time.time() - start < timeout:
+        for sel in selectors:
+            try:
+                if sb.cdp.is_element_visible(sel):
+                    return sel
+            except Exception:
+                continue
+        time.sleep(0.4)
+    return None
+
+
+def _cdp_click_login_submit(sb, pwd_sel: str) -> bool:
+    for sel in ('button[type="submit"]', 'button.login-btn', 'form button[type="submit"]'):
+        try:
+            if sb.cdp.is_element_visible(sel):
+                sb.cdp.click(sel)
+                log(f"✅ 已点击登录按钮 ({sel})")
+                return True
+        except Exception:
+            continue
+
+    try:
+        clicked = sb.cdp.evaluate('''
+            (() => {
+                const btns = document.querySelectorAll('button, input[type="submit"]');
+                for (const el of btns) {
+                    const st = window.getComputedStyle(el);
+                    if (el.disabled || st.display === 'none' || st.visibility === 'hidden') continue;
+                    const txt = (el.innerText || el.value || '').trim().toLowerCase();
+                    if (txt === 'log in' || txt === 'login' || txt === 'sign in') {
+                        el.click();
+                        return true;
+                    }
+                }
+                const form = document.querySelector('form');
+                if (form) {
+                    if (form.requestSubmit) form.requestSubmit();
+                    else form.submit();
+                    return true;
+                }
+                return false;
+            })()
+        ''')
+        if clicked:
+            log("✅ 已通过文本/表单提交登录")
+            return True
+    except Exception:
+        pass
+
+    try:
+        sb.cdp.press_keys(pwd_sel, "\n")
+        log("✅ 已通过回车提交登录")
+        return True
+    except Exception:
+        return False
+
+
+def login(sb, email: str, password: str) -> bool:
+    EMAIL_SELECTORS = [
+        'input[type="email"]',
+        'input#email',
+        'input[name="email"]',
+        'input[autocomplete="email"]',
+        'input[autocomplete="username"]',
+        'input[placeholder*="email" i]',
+        'form input[type="text"]',
+    ]
+    PASSWORD_SELECTORS = [
+        'input[type="password"]',
+        'input#password',
+        'input[name="password"]',
+        'input[autocomplete="current-password"]',
+    ]
+
+    log("通过 CDP Mode 访问登录页...")
+    sb.activate_cdp_mode(LOGIN_URL)
+    time.sleep(3.5)
+
+    try:
+        if "/dashboard" in sb.cdp.get_current_url():
+            log("✅ 当前会话已处于仪表盘")
+            sb.reconnect()
+            block_ads_modals(sb)
+            return True
+    except Exception:
+        pass
+
+    email_sel = _cdp_find_visible_selector(sb, EMAIL_SELECTORS, timeout=14.0)
+    if not email_sel:
+        log("首次加载未出现登录框，刷新一次...", "WARN")
+        sb.cdp.open(LOGIN_URL)
+        time.sleep(4.0)
+        email_sel = _cdp_find_visible_selector(sb, EMAIL_SELECTORS, timeout=10.0)
+
+    if not email_sel:
+        log("未找到邮箱输入框", "ERROR")
+        return False
+
+    pwd_sel = _cdp_find_visible_selector(sb, PASSWORD_SELECTORS, timeout=6.0)
+    if not pwd_sel:
+        log("未找到密码输入框", "ERROR")
+        return False
+
+    log(f"✅ 找到登录表单 (email={email_sel}, password={pwd_sel})")
+    sb.cdp.click(email_sel)
+    sb.cdp.type(email_sel, email)
+    time.sleep(0.3)
+    sb.cdp.click(pwd_sel)
+    sb.cdp.type(pwd_sel, password)
+    time.sleep(0.4)
+
+    if not _cdp_wait_and_solve_turnstile(sb, timeout=36):
+        log("当前出口登录页 Turnstile 未通过", "WARN")
+        return False
+
+    log("提交登录...")
+    if not _cdp_click_login_submit(sb, pwd_sel):
+        log("提交登录按钮点击失败", "WARN")
+        return False
+
+    log("等待跳转到仪表盘...")
+    redirected = False
+    for _ in range(36):
+        try:
+            cur_url = sb.cdp.get_current_url()
+            if "/dashboard" in cur_url or "/client/dashboard" in cur_url:
+                redirected = True
+                break
+        except Exception:
+            pass
+        time.sleep(0.5)
+
+    if not redirected:
+        log("提交后未成功跳转到仪表盘", "WARN")
+        return False
+
+    # 登录完成后重连 WebDriver，交回后续控制台操作
+    sb.reconnect()
+    ensure_driver_connected(sb)
+    block_ads_modals(sb)
+    log("✅ 登录成功并进入仪表盘")
+    return True
 
 
 # ====================== 服务器 API 状态查询 ======================
@@ -916,10 +1119,7 @@ def handle_post_power_gates(
     prev_state: Optional[str] = None,
     max_gate_wait: float = 6.0
 ) -> bool:
-    """
-    快速检测点击 Start / Restart 后的前置关卡（激励广告页 / Alert / CF Turnstile 弹窗）。
-    若后端状态已响应且无弹窗/广告，约 2 秒内立即放行进入状态监控。
-    """
+    """快速检测点击 Start / Restart 后的前置关卡（激励广告页 / Alert / CF Turnstile 弹窗）"""
     safe_id = mask_server_id(identifier)
     start = time.time()
     entered_ad = False
@@ -974,142 +1174,6 @@ def handle_post_power_gates(
         handle_restart_turnstile_modal(sb, wait_appear=1.0, timeout=75)
 
     block_ads_modals(sb)
-    return True
-
-
-# ====================== 登录流程 ======================
-def _find_visible_selector(sb, selectors: List[str], timeout: float = 12.0) -> Optional[str]:
-    start = time.time()
-    while time.time() - start < timeout:
-        ensure_driver_connected(sb)
-        for sel in selectors:
-            try:
-                if sb.is_element_visible(sel):
-                    return sel
-            except Exception:
-                continue
-        time.sleep(0.4)
-    return None
-
-
-def _click_login_submit(sb, pwd_sel: str) -> bool:
-    ensure_driver_connected(sb)
-    for sel in ('button[type="submit"]', 'button.login-btn', 'form button[type="submit"]'):
-        try:
-            if sb.is_element_visible(sel):
-                sb.click(sel)
-                log(f"✅ 已点击登录按钮 ({sel})")
-                return True
-        except Exception:
-            continue
-
-    try:
-        clicked = sb.execute_script('''
-            var btns = document.querySelectorAll('button, input[type="submit"]');
-            for (var i = 0; i < btns.length; i++) {
-                var el = btns[i];
-                var st = window.getComputedStyle(el);
-                if (el.disabled || st.display === 'none' || st.visibility === 'hidden') continue;
-                var txt = (el.innerText || el.value || '').trim().toLowerCase();
-                if (txt === 'log in' || txt === 'login' || txt === 'sign in') {
-                    el.click();
-                    return true;
-                }
-            }
-            var form = document.querySelector('form');
-            if (form) {
-                if (form.requestSubmit) form.requestSubmit();
-                else form.submit();
-                return true;
-            }
-            return false;
-        ''')
-        if clicked:
-            log("✅ 已通过文本/表单提交登录")
-            return True
-    except Exception:
-        pass
-
-    try:
-        sb.type(pwd_sel, "\n")
-        log("✅ 已通过回车提交登录")
-        return True
-    except Exception:
-        return False
-
-
-def login(sb, email: str, password: str) -> bool:
-    EMAIL_SELECTORS = [
-        'input[type="email"]',
-        'input#email',
-        'input[name="email"]',
-        'input[autocomplete="email"]',
-        'input[autocomplete="username"]',
-        'input[placeholder*="email" i]',
-        'form input[type="text"]',
-    ]
-    PASSWORD_SELECTORS = [
-        'input[type="password"]',
-        'input#password',
-        'input[name="password"]',
-        'input[autocomplete="current-password"]',
-    ]
-
-    log("访问登录页...")
-    safe_open(sb, LOGIN_URL, reconnect_time=5.0)
-
-    if "/dashboard" in safe_get_current_url(sb):
-        log("✅ 当前会话已处于仪表盘")
-        block_ads_modals(sb)
-        return True
-
-    email_sel = _find_visible_selector(sb, EMAIL_SELECTORS, timeout=12.0)
-    if not email_sel:
-        log("首次加载未出现登录框，重连一次...", "WARN")
-        safe_open(sb, LOGIN_URL, reconnect_time=5.0)
-        email_sel = _find_visible_selector(sb, EMAIL_SELECTORS, timeout=10.0)
-
-    if not email_sel:
-        log("未找到邮箱输入框", "ERROR")
-        return False
-
-    pwd_sel = _find_visible_selector(sb, PASSWORD_SELECTORS, timeout=6.0)
-    if not pwd_sel:
-        log("未找到密码输入框", "ERROR")
-        return False
-
-    log(f"✅ 找到登录表单 (email={email_sel}, password={pwd_sel})")
-    sb.clear(email_sel)
-    sb.type(email_sel, email)
-    time.sleep(0.2)
-    sb.clear(pwd_sel)
-    sb.type(pwd_sel, password)
-    time.sleep(0.3)
-
-    if not wait_for_turnstile_success(sb, timeout=35):
-        log("当前 IP 登录页 Turnstile 未通过", "WARN")
-        return False
-
-    log("提交登录...")
-    if not _click_login_submit(sb, pwd_sel):
-        log("提交登录按钮点击失败", "WARN")
-        return False
-
-    log("等待跳转到仪表盘...")
-    redirected = False
-    for _ in range(36):
-        cur_url = safe_get_current_url(sb)
-        if "/dashboard" in cur_url or "/client/dashboard" in cur_url:
-            redirected = True
-            break
-        time.sleep(0.5)
-
-    if not redirected:
-        log("提交后未成功跳转到仪表盘", "WARN")
-        return False
-
-    block_ads_modals(sb)
-    log("✅ 登录成功并进入仪表盘")
     return True
 
 
@@ -1390,7 +1454,6 @@ def restart_server(sb, identifier: str) -> bool:
     else:
         log(f"服务器已处于过渡状态 ({initial_state})，直接进入状态监控与恢复流程")
 
-    # ── 高频状态机轮询（每 3s 检测一次，正常机器跑完即退，卡 stopping 满 55s 主动强杀） ──
     log(f"开始轮询服务器状态（最长 {POLL_TIMEOUT_SECONDS} 秒）: {safe_id}")
     start_poll = time.time()
     deadline = start_poll + POLL_TIMEOUT_SECONDS
@@ -1478,7 +1541,8 @@ def process_account(
     password: str,
     tg_token: str,
     tg_chat: str,
-    initial_runner_ip: str = ""
+    initial_runner_ip: str = "",
+    initial_proxy: Optional[str] = None
 ):
     log(f"{'='*50}")
     log(f"开始处理账号 {idx} | {mask_email(email)}")
@@ -1489,11 +1553,12 @@ def process_account(
         log("启用虚拟显示器 (Xvfb) GUI 模式")
 
     last_fail_shot = ""
+    proxy_url = initial_proxy
 
     for attempt in range(1, MAX_LOGIN_ATTEMPTS + 1):
         if attempt > 1:
-            log(f"🔄 账号 {idx} 第 {attempt}/{MAX_LOGIN_ATTEMPTS} 次登录重试，立即更换 WARP IP...", "WARN")
-            restart_warp(avoid_ip=initial_runner_ip)
+            log(f"🔄 账号 {idx} 第 {attempt}/{MAX_LOGIN_ATTEMPTS} 次登录重试，重新获取 WARP SOCKS5 代理...", "WARN")
+            proxy_url = restart_warp_proxy(avoid_ip=initial_runner_ip)
 
         user_data_dir = tempfile.mkdtemp(prefix=f"wisp_usr_{idx}_try{attempt}_")
         sb_kwargs = dict(
@@ -1501,8 +1566,10 @@ def process_account(
             test=True,
             locale="en",
             user_data_dir=user_data_dir,
-            chromium_arg="--disable-blink-features=AutomationControlled,--disable-quic",
+            chromium_arg="--disable-quic",
         )
+        if proxy_url:
+            sb_kwargs["proxy"] = proxy_url
         if use_xvfb:
             sb_kwargs["xvfb"] = True
             sb_kwargs["xvfb_metrics"] = "1920,1080"
@@ -1645,14 +1712,15 @@ def main():
         log(f"Runner 初始原生 IP: {initial_runner_ip}")
 
     for idx, email, password in selected:
-        restart_warp(avoid_ip=initial_runner_ip)
+        proxy_url = restart_warp_proxy(avoid_ip=initial_runner_ip)
         process_account(
             idx,
             email,
             password,
             tg_token,
             tg_chat,
-            initial_runner_ip=initial_runner_ip
+            initial_runner_ip=initial_runner_ip,
+            initial_proxy=proxy_url
         )
 
     log("所有账号处理完毕")
