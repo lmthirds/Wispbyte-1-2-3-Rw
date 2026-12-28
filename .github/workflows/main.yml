@@ -23,26 +23,18 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Cache pip packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-wispbyte-${{ hashFiles('.github/workflows/main.yml') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-wispbyte-
-
       - name: Install Chrome, Xvfb & Cloudflare WARP
         run: |
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
           wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ./google-chrome-stable_current_amd64.deb cloudflare-warp xvfb xauth python3-tk scrot unzip
+          sudo apt-get install -y --no-install-recommends ./google-chrome-stable_current_amd64.deb cloudflare-warp xvfb xauth python3-tk scrot unzip curl
           rm -f google-chrome-stable_current_amd64.deb
 
       - name: Install Python Dependencies
         run: |
-          pip install seleniumbase requests pyautogui
+          pip install --upgrade seleniumbase requests pyautogui
 
       - name: Run Python script
         env:
