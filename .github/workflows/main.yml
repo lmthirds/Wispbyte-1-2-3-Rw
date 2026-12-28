@@ -6,13 +6,93 @@ on:
   workflow_dispatch:
     inputs:
       accounts:
-        description: '指定运行的邮箱（多个用英文逗号分隔，留空运行全部）'
+        description: '指定运行的邮箱或账号槽位号（如 1,3 或 a@b.com，英文逗号分隔，留空运行全部）'
         required: false
         default: ''
+      require_proxy:
+        description: '是否强制要求代理（true=严禁回退Runner原生IP防风控，false=无代理时允许直连）'
+        required: false
+        type: choice
+        default: 'true'
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: read
 
 jobs:
-  run-script:
+  # 阶段 1：仅扫描已配置的账号槽位，生成独立隔离的 Matrix 列表（不泄露任何敏感信息）
+  prepare:
+    name: Discover Accounts
     runs-on: ubuntu-24.04
+    outputs:
+      slots: ${{ steps.discover.outputs.slots }}
+      has_accounts: ${{ steps.discover.outputs.has_accounts }}
+
+    steps:
+      - name: Resolve target account slots
+        id: discover
+        env:
+          INPUT_ACCOUNTS: ${{ github.event.inputs.accounts }}
+          WISPBYTE_1: ${{ secrets.WISPBYTE_1 }}
+          WISPBYTE_2: ${{ secrets.WISPBYTE_2 }}
+          WISPBYTE_3: ${{ secrets.WISPBYTE_3 }}
+          WISPBYTE_4: ${{ secrets.WISPBYTE_4 }}
+          WISPBYTE_5: ${{ secrets.WISPBYTE_5 }}
+          WISPBYTE_6: ${{ secrets.WISPBYTE_6 }}
+          WISPBYTE_7: ${{ secrets.WISPBYTE_7 }}
+          WISPBYTE_8: ${{ secrets.WISPBYTE_8 }}
+          WISPBYTE_9: ${{ secrets.WISPBYTE_9 }}
+          WISPBYTE_10: ${{ secrets.WISPBYTE_10 }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          configured = {}
+          for i in range(1, 11):
+              raw = os.environ.get(f"WISPBYTE_{i}", "").strip()
+              if not raw or "-----" not in raw:
+                  continue
+              parts = raw.split("-----")
+              email = parts[0].strip().lower()
+              password = parts[1].strip() if len(parts) >= 2 else ""
+              if email and password:
+                  configured[i] = email
+
+          raw_input = os.environ.get("INPUT_ACCOUNTS", "").strip()
+          if raw_input:
+              targets = [x.strip().lower() for x in raw_input.split(",") if x.strip()]
+              selected = []
+              for t in targets:
+                  if t.isdigit() and int(t) in configured:
+                      slot = int(t)
+                      if slot not in selected:
+                          selected.append(slot)
+                  else:
+                      for slot, email in configured.items():
+                          if email == t and slot not in selected:
+                              selected.append(slot)
+          else:
+              selected = sorted(configured.keys())
+
+          print(f"Matched account slots: {selected}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"slots={json.dumps(selected)}\n")
+              f.write(f"has_accounts={'true' if selected else 'false'}\n")
+          PY
+
+  # 阶段 2：每个账号在完全独立的全新 Runner 中运行，挂载各自的 sing-box 代理出口
+  keepalive:
+    name: Account #${{ matrix.slot }}
+    needs: prepare
+    if: needs.prepare.outputs.has_accounts == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: ${{ fromJson(needs.prepare.outputs.slots) }}
 
     steps:
       - name: Checkout code
@@ -23,29 +103,65 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Chrome, Xvfb & Cloudflare WARP
+      - name: Install Chrome & Xvfb
         run: |
-          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
           wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ./google-chrome-stable_current_amd64.deb cloudflare-warp xvfb xauth python3-tk scrot unzip curl
+          sudo apt-get install -y --no-install-recommends \
+            ./google-chrome-stable_current_amd64.deb \
+            xvfb xauth python3-tk scrot unzip curl jq ca-certificates
           rm -f google-chrome-stable_current_amd64.deb
+
+      - name: Install sing-box
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SB_URL=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/SagerNet/sing-box/releases/latest \
+            | jq -r '.assets[] | select(.name | test("linux-amd64\\.tar\\.gz$")) | .browser_download_url' \
+            | head -n 1 || true)
+          if [ -z "$SB_URL" ] || [ "$SB_URL" = "null" ]; then
+            SB_URL="https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-linux-amd64.tar.gz"
+          fi
+          echo "Installing sing-box from: $SB_URL"
+          curl -fsSL "$SB_URL" -o /tmp/sing-box.tar.gz
+          tar -xzf /tmp/sing-box.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/sing-box-*-linux-amd64/sing-box /usr/local/bin/sing-box
+          rm -rf /tmp/sing-box.tar.gz /tmp/sing-box-*-linux-amd64
+          sing-box version
 
       - name: Install Python Dependencies
         run: |
           pip install --upgrade seleniumbase requests pyautogui
 
-      - name: Run Python script
+      - name: Run Isolated Keepalive (Account #${{ matrix.slot }})
         env:
-          INPUT_ACCOUNTS: ${{ github.event.inputs.accounts }}
-          USERNAMES: ${{ secrets.USERNAMES }}
-          PASSWORDS: ${{ secrets.PASSWORDS }}
+          ACCOUNT_SLOT: ${{ matrix.slot }}
+          REQUIRE_PROXY: ${{ github.event.inputs.require_proxy || 'true' }}
+          JITTER_MAX_SECONDS: ${{ github.event_name == 'schedule' && '45' || '0' }}
           WISPBYTE_1: ${{ secrets.WISPBYTE_1 }}
           WISPBYTE_2: ${{ secrets.WISPBYTE_2 }}
           WISPBYTE_3: ${{ secrets.WISPBYTE_3 }}
           WISPBYTE_4: ${{ secrets.WISPBYTE_4 }}
           WISPBYTE_5: ${{ secrets.WISPBYTE_5 }}
+          WISPBYTE_6: ${{ secrets.WISPBYTE_6 }}
+          WISPBYTE_7: ${{ secrets.WISPBYTE_7 }}
+          WISPBYTE_8: ${{ secrets.WISPBYTE_8 }}
+          WISPBYTE_9: ${{ secrets.WISPBYTE_9 }}
+          WISPBYTE_10: ${{ secrets.WISPBYTE_10 }}
+          PROXY_1: ${{ secrets.PROXY_1 }}
+          PROXY_2: ${{ secrets.PROXY_2 }}
+          PROXY_3: ${{ secrets.PROXY_3 }}
+          PROXY_4: ${{ secrets.PROXY_4 }}
+          PROXY_5: ${{ secrets.PROXY_5 }}
+          PROXY_6: ${{ secrets.PROXY_6 }}
+          PROXY_7: ${{ secrets.PROXY_7 }}
+          PROXY_8: ${{ secrets.PROXY_8 }}
+          PROXY_9: ${{ secrets.PROXY_9 }}
+          PROXY_10: ${{ secrets.PROXY_10 }}
+          PROXIES: ${{ secrets.PROXIES }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python scripts/main.py
@@ -54,6 +170,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: run-screenshots
+          name: run-screenshots-acc-${{ matrix.slot }}
           path: output/screenshots/*.png
           if-no-files-found: ignore
