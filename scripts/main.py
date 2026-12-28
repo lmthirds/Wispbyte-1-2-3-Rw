@@ -805,7 +805,6 @@ class SingBoxManager:
         )
 
     def start(self, proxy_uri: str, avoid_ip: str = "", avoid_ip_future: Optional[Future] = None) -> bool:
-        # 同一节点已存活且健康时直接复用，省去重试阶段重复建连与探测
         if self.is_alive_for(proxy_uri):
             log(f"♻️ 复用已就绪 sing-box 代理 [{self.protocol}] | 127.0.0.1:{self.port} | 出口 IP: {mask_ip(self.exit_ip)}")
             return True
@@ -888,7 +887,6 @@ class SingBoxManager:
         finally:
             log_fp.close()
 
-        # 50ms 细粒度等待本地端口就绪
         port_ready = False
         for _ in range(80):
             if self.proc.poll() is not None:
@@ -906,7 +904,6 @@ class SingBoxManager:
             self.stop()
             return False
 
-        # 并行执行三项代理探测：出口 IP + Turnstile 连通性 + 归属时区
         proxy_url = self.http_proxy_url
         with ThreadPoolExecutor(max_workers=3) as pool:
             ip_fut = pool.submit(get_current_ip, 5, proxy_url)
@@ -916,7 +913,6 @@ class SingBoxManager:
             exit_ip = ip_fut.result()
             ts_ok = ts_fut.result()
             try:
-                # 若前两项已就绪，最多再给地理接口 1.2s，绝不拖慢启动
                 geo = geo_fut.result(timeout=1.2)
             except Exception:
                 geo = {}
@@ -1153,7 +1149,6 @@ def _cdp_wait_and_solve_turnstile(sb, timeout: int = 40) -> str:
     log("等待 Turnstile 验证组件渲染 (CDP Mode)...")
     _cdp_center_turnstile(sb)
 
-    # 1. 等待组件加载或自动静默通过
     wait_widget_start = time.time()
     while time.time() - wait_widget_start < 10:
         st = _cdp_get_turnstile_state(sb)
@@ -1165,7 +1160,6 @@ def _cdp_wait_and_solve_turnstile(sb, timeout: int = 40) -> str:
             return "load_error"
         if st.get("widgetPresent"):
             log("✅ Turnstile iframe 已加载")
-            # 给静默验证留 1.2s 窗口，但每 0.3s 检测一次，通过即退出
             for _ in range(4):
                 time.sleep(0.3)
                 st2 = _cdp_get_turnstile_state(sb)
@@ -1177,7 +1171,6 @@ def _cdp_wait_and_solve_turnstile(sb, timeout: int = 40) -> str:
             break
         time.sleep(0.3)
 
-    # 2. 需要交互点击时执行 GUI 点击 + 主动轮询结果
     start = time.time()
     max_clicks = 4
     clicks = 0
@@ -1284,7 +1277,6 @@ def handle_restart_turnstile_modal(sb, wait_appear: float = 3.5, timeout: int = 
     if not modal_appeared:
         return (False, True)
 
-    # 等待弹窗内 Turnstile iframe 渲染或自动通过
     render_wait_start = time.time()
     while time.time() - render_wait_start < 2.5:
         if not is_start_captcha_modal_visible(sb):
@@ -2655,7 +2647,6 @@ def process_account(
                     return False
             finally:
                 shutil.rmtree(user_data_dir, ignore_errors=True)
-                # 多备用节点时切换下一节点；单节点重试保持代理存活以节省重启耗时
                 if len(task.proxy_uris) > 1 or attempt >= attempts:
                     sb_mgr.stop()
     finally:
@@ -2743,6 +2734,15 @@ def load_account_tasks() -> List[AccountTask]:
     return tasks
 
 
+def _resolve_jitter_max(event_name: str, total_slots: int, raw_jitter: str) -> int:
+    raw = (raw_jitter or "").strip()
+    if raw:
+        return _parse_int_prefix(raw) or 0
+    if event_name == "schedule" and total_slots != 1:
+        return 60
+    return 0
+
+
 def main():
     tg_token = os.environ.get("TG_BOT_TOKEN", "").strip()
     tg_chat = os.environ.get("TG_CHAT_ID", "").strip()
@@ -2751,8 +2751,12 @@ def main():
 
     require_proxy = _parse_bool_param(os.environ.get("REQUIRE_PROXY", "true"))
     total_slots = _parse_int_prefix(os.environ.get("TOTAL_SLOTS", "0")) or 0
-    explicit_jitter = _parse_bool_param(os.environ.get("EXPLICIT_JITTER", "false"))
-    jitter_max = _parse_int_prefix(os.environ.get("JITTER_MAX_SECONDS", "0")) or 0
+    event_name = os.environ.get("EVENT_NAME", "").strip().lower()
+    jitter_max = _resolve_jitter_max(
+        event_name=event_name,
+        total_slots=total_slots,
+        raw_jitter=os.environ.get("JITTER_MAX_SECONDS", ""),
+    )
 
     tasks = load_account_tasks()
     _sanitize_sensitive_env()
@@ -2761,13 +2765,11 @@ def main():
         log("未找到任何有效账号，请检查 Secrets 设置", "ERROR")
         sys.exit(1)
 
-    # 后台异步探测 Runner 原生 IP，零额外等待
     bg_pool = ThreadPoolExecutor(max_workers=1)
     native_ip_future = bg_pool.submit(get_current_ip, 4)
 
     try:
-        # 仅在多账号并发或用户显式指定时执行防关联启动抖动，单账号直接 0 秒跳过
-        if jitter_max > 0 and (explicit_jitter or total_slots != 1):
+        if jitter_max > 0:
             delay = random.randint(5, max(5, jitter_max))
             log(f"防关联随机启动延迟: 等待 {delay} 秒...")
             time.sleep(delay)
