@@ -10,137 +10,40 @@ on:
         required: false
         default: ''
       require_proxy:
-        description: '是否强制要求代理（true=严禁回退Runner原生IP防风控，false=无代理时允许直连）'
+        description: '是否强制要求代理（true=严禁回退Runner原生IP且拦截重复节点，false=无代理时允许直连）'
         required: false
         type: choice
         default: 'true'
         options:
           - 'true'
           - 'false'
+      jitter_max_seconds:
+        description: '防关联最大随机启动延迟秒数（留空则多账号定时默认60秒、单账号/手动默认0秒）'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
+env:
+  DEPS_CACHE_VERSION: v1
+
 jobs:
-  # 阶段 1：仅扫描已配置的账号槽位，生成独立隔离的 Matrix 列表（不泄露任何敏感信息）
+  # 阶段 1：扫描有效账号槽位 + 跨账号代理碰撞审计（不泄露任何敏感明文）
   prepare:
-    name: Discover Accounts
+    name: Discover & Audit Accounts
     runs-on: ubuntu-24.04
     outputs:
       slots: ${{ steps.discover.outputs.slots }}
+      slot_count: ${{ steps.discover.outputs.slot_count }}
       has_accounts: ${{ steps.discover.outputs.has_accounts }}
 
     steps:
-      - name: Resolve target account slots
+      - name: Resolve target slots and audit proxy isolation
         id: discover
         env:
           INPUT_ACCOUNTS: ${{ github.event.inputs.accounts }}
-          WISPBYTE_1: ${{ secrets.WISPBYTE_1 }}
-          WISPBYTE_2: ${{ secrets.WISPBYTE_2 }}
-          WISPBYTE_3: ${{ secrets.WISPBYTE_3 }}
-          WISPBYTE_4: ${{ secrets.WISPBYTE_4 }}
-          WISPBYTE_5: ${{ secrets.WISPBYTE_5 }}
-          WISPBYTE_6: ${{ secrets.WISPBYTE_6 }}
-          WISPBYTE_7: ${{ secrets.WISPBYTE_7 }}
-          WISPBYTE_8: ${{ secrets.WISPBYTE_8 }}
-          WISPBYTE_9: ${{ secrets.WISPBYTE_9 }}
-          WISPBYTE_10: ${{ secrets.WISPBYTE_10 }}
-        run: |
-          python3 - <<'PY'
-          import json, os
-
-          configured = {}
-          for i in range(1, 11):
-              raw = os.environ.get(f"WISPBYTE_{i}", "").strip()
-              if not raw or "-----" not in raw:
-                  continue
-              parts = raw.split("-----")
-              email = parts[0].strip().lower()
-              password = parts[1].strip() if len(parts) >= 2 else ""
-              if email and password:
-                  configured[i] = email
-
-          raw_input = os.environ.get("INPUT_ACCOUNTS", "").strip()
-          if raw_input:
-              targets = [x.strip().lower() for x in raw_input.split(",") if x.strip()]
-              selected = []
-              for t in targets:
-                  if t.isdigit() and int(t) in configured:
-                      slot = int(t)
-                      if slot not in selected:
-                          selected.append(slot)
-                  else:
-                      for slot, email in configured.items():
-                          if email == t and slot not in selected:
-                              selected.append(slot)
-          else:
-              selected = sorted(configured.keys())
-
-          print(f"Matched account slots: {selected}")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-              f.write(f"slots={json.dumps(selected)}\n")
-              f.write(f"has_accounts={'true' if selected else 'false'}\n")
-          PY
-
-  # 阶段 2：每个账号在完全独立的全新 Runner 中运行，挂载各自的 sing-box 代理出口
-  keepalive:
-    name: Account #${{ matrix.slot }}
-    needs: prepare
-    if: needs.prepare.outputs.has_accounts == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        slot: ${{ fromJson(needs.prepare.outputs.slots) }}
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install Chrome & Xvfb
-        run: |
-          wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            ./google-chrome-stable_current_amd64.deb \
-            xvfb xauth python3-tk scrot unzip curl jq ca-certificates
-          rm -f google-chrome-stable_current_amd64.deb
-
-      - name: Install sing-box
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          SB_URL=$(curl -fsSL \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/SagerNet/sing-box/releases/latest \
-            | jq -r '.assets[] | select(.name | test("linux-amd64\\.tar\\.gz$")) | .browser_download_url' \
-            | head -n 1 || true)
-          if [ -z "$SB_URL" ] || [ "$SB_URL" = "null" ]; then
-            SB_URL="https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-linux-amd64.tar.gz"
-          fi
-          echo "Installing sing-box from: $SB_URL"
-          curl -fsSL "$SB_URL" -o /tmp/sing-box.tar.gz
-          tar -xzf /tmp/sing-box.tar.gz -C /tmp
-          sudo install -m 0755 /tmp/sing-box-*-linux-amd64/sing-box /usr/local/bin/sing-box
-          rm -rf /tmp/sing-box.tar.gz /tmp/sing-box-*-linux-amd64
-          sing-box version
-
-      - name: Install Python Dependencies
-        run: |
-          pip install --upgrade seleniumbase requests pyautogui
-
-      - name: Run Isolated Keepalive (Account #${{ matrix.slot }})
-        env:
-          ACCOUNT_SLOT: ${{ matrix.slot }}
           REQUIRE_PROXY: ${{ github.event.inputs.require_proxy || 'true' }}
-          JITTER_MAX_SECONDS: ${{ github.event_name == 'schedule' && '45' || '0' }}
           WISPBYTE_1: ${{ secrets.WISPBYTE_1 }}
           WISPBYTE_2: ${{ secrets.WISPBYTE_2 }}
           WISPBYTE_3: ${{ secrets.WISPBYTE_3 }}
@@ -162,9 +65,249 @@ jobs:
           PROXY_9: ${{ secrets.PROXY_9 }}
           PROXY_10: ${{ secrets.PROXY_10 }}
           PROXIES: ${{ secrets.PROXIES }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          from urllib.parse import urlsplit, urlunsplit
+
+          def split_proxy_lines(raw: str):
+              text = (raw or "").strip()
+              if not text:
+                  return []
+              if text.startswith("{"):
+                  return [text]
+              return [
+                  line.strip()
+                  for line in text.splitlines()
+                  if line.strip() and not line.strip().startswith("#")
+              ]
+
+          def parse_positional_pool(raw: str):
+              text = (raw or "").strip()
+              if not text:
+                  return []
+              if text.startswith("{"):
+                  return [text]
+              lines = []
+              for line in raw.splitlines():
+                  s = line.strip()
+                  lines.append("" if (not s or s.startswith("#")) else s)
+              return lines
+
+          def normalize_proxy_fingerprint(uri: str) -> str:
+              s = uri.strip()
+              if s.startswith("{"):
+                  try:
+                      obj = json.loads(s)
+                      canonical = json.dumps(obj, sort_keys=True, separators=(",", ":"))
+                  except Exception:
+                      canonical = s
+              else:
+                  p = urlsplit(s)
+                  netloc = p.netloc
+                  if p.hostname:
+                      auth = ""
+                      if p.username is not None:
+                          auth = p.username + (f":{p.password}" if p.password is not None else "") + "@"
+                      host = f"[{p.hostname.lower()}]" if ":" in p.hostname else p.hostname.lower()
+                      port = f":{p.port}" if p.port else ""
+                      netloc = f"{auth}{host}{port}"
+                  canonical = urlunsplit((p.scheme.lower(), netloc, p.path, p.query, ""))
+              return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+          require_proxy = os.environ.get("REQUIRE_PROXY", "true").strip().lower() in ("1", "true", "yes", "on")
+          pool_lines = parse_positional_pool(os.environ.get("PROXIES", ""))
+
+          configured = {}
+          slot_proxies = {}
+          for i in range(1, 11):
+              raw = os.environ.get(f"WISPBYTE_{i}", "").strip()
+              if not raw or "-----" not in raw:
+                  continue
+              parts = raw.split("-----", 2)
+              email = parts[0].strip().lower()
+              password = parts[1].strip() if len(parts) >= 2 else ""
+              inline_proxy = parts[2].strip() if len(parts) >= 3 else ""
+              if not (email and password):
+                  continue
+              configured[i] = email
+
+              proxies = split_proxy_lines(os.environ.get(f"PROXY_{i}", ""))
+              if not proxies and inline_proxy:
+                  proxies = split_proxy_lines(inline_proxy)
+              if not proxies and 0 <= (i - 1) < len(pool_lines) and pool_lines[i - 1]:
+                  proxies = [pool_lines[i - 1]]
+              slot_proxies[i] = proxies
+
+          raw_input = os.environ.get("INPUT_ACCOUNTS", "").strip()
+          if raw_input:
+              targets = [x.strip().lower() for x in raw_input.split(",") if x.strip()]
+              selected = []
+              for t in targets:
+                  if t.isdigit() and int(t) in configured:
+                      slot = int(t)
+                      if slot not in selected:
+                          selected.append(slot)
+                  else:
+                      for slot, email in configured.items():
+                          if email == t and slot not in selected:
+                              selected.append(slot)
+              if not selected:
+                  print(f"::error::指定的 accounts 参数 '{raw_input}' 未匹配到任何已配置账号槽位 (已配置槽位: {sorted(configured.keys())})")
+                  sys.exit(1)
+          else:
+              selected = sorted(configured.keys())
+
+          if not selected:
+              print("::error::未检测到任何有效账号配置 (WISPBYTE_1 ~ WISPBYTE_10)")
+              sys.exit(1)
+
+          fp_owners = {}
+          collisions = []
+          for slot in selected:
+              for uri in slot_proxies.get(slot, []):
+                  fp = normalize_proxy_fingerprint(uri)
+                  if fp in fp_owners and fp_owners[fp] != slot:
+                      collisions.append((fp_owners[fp], slot, fp))
+                  else:
+                      fp_owners[fp] = slot
+
+          if collisions:
+              for s1, s2, fp in collisions:
+                  msg = f"防关联检查告警：账号槽位 #{s1} 与 #{s2} 配置了完全相同的代理节点 (hash={fp})，存在同 IP 关联风险！"
+                  if require_proxy:
+                      print(f"::error::{msg}")
+                  else:
+                      print(f"::warning::{msg}")
+              if require_proxy:
+                  print("::error::由于 REQUIRE_PROXY=true，已中止本次运行以防止多账号同 IP 风控。请为每个槽位配置独立节点。")
+                  sys.exit(1)
+
+          print(f"Matched account slots: {selected} (count={len(selected)})")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"slots={json.dumps(selected)}\n")
+              f.write(f"slot_count={len(selected)}\n")
+              f.write("has_accounts=true\n")
+          PY
+
+  # 阶段 2：每个账号在独立 Runner 中运行（复用缓存 + 按需补装，大幅压缩启动耗时）
+  keepalive:
+    name: Account #${{ matrix.slot }}
+    needs: prepare
+    if: needs.prepare.outputs.has_accounts == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: ${{ fromJson(needs.prepare.outputs.slots) }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache Python venv & sing-box
+        id: runtime-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.wisp-venv
+            ~/.local/bin/sing-box
+          key: wisp-runtime-ubuntu24-py311-${{ env.DEPS_CACHE_VERSION }}
+
+      - name: Fast Setup Runtime (Chrome / Xvfb / sing-box / Python venv)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+          # 1. 后台按需安装 sing-box（缓存命中则直接跳过）
+          SB_PID=""
+          if [ ! -x "$HOME/.local/bin/sing-box" ]; then
+            (
+              SB_URL=$(curl -fsSL \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                https://api.github.com/repos/SagerNet/sing-box/releases/latest \
+                | jq -r '.assets[] | select(.name | test("linux-amd64\\.tar\\.gz$")) | .browser_download_url' \
+                | head -n 1 || true)
+              if [ -z "$SB_URL" ] || [ "$SB_URL" = "null" ]; then
+                SB_URL="https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-amd64.tar.gz"
+              fi
+              echo "Downloading sing-box: $SB_URL"
+              curl -fsSL "$SB_URL" -o /tmp/sing-box.tar.gz
+              tar -xzf /tmp/sing-box.tar.gz -C /tmp
+              install -m 0755 /tmp/sing-box-*-linux-amd64/sing-box "$HOME/.local/bin/sing-box"
+              rm -rf /tmp/sing-box.tar.gz /tmp/sing-box-*-linux-amd64
+            ) &
+            SB_PID=$!
+          fi
+
+          # 2. 后台按需准备 Python venv（缓存命中且导入正常则直接跳过）
+          VENV_PID=""
+          if ! "$HOME/.wisp-venv/bin/python" -c "import seleniumbase, requests, pyautogui" >/dev/null 2>&1; then
+            (
+              rm -rf "$HOME/.wisp-venv"
+              python -m venv "$HOME/.wisp-venv"
+              "$HOME/.wisp-venv/bin/pip" install -q --no-cache-dir --prefer-binary seleniumbase requests pyautogui
+            ) &
+            VENV_PID=$!
+          fi
+
+          # 3. 前台检测并仅补装缺失的系统依赖（ubuntu-24.04 通常已预装 Chrome）
+          MISSING_PKGS=""
+          for pkg in xvfb xauth python3-tk scrot unzip curl jq ca-certificates; do
+            dpkg -s "$pkg" >/dev/null 2>&1 || MISSING_PKGS="$MISSING_PKGS $pkg"
+          done
+
+          NEED_CHROME=0
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v google-chrome-stable >/dev/null 2>&1; then
+            NEED_CHROME=1
+          fi
+
+          if [ "$NEED_CHROME" -eq 1 ] || [ -n "$MISSING_PKGS" ]; then
+            sudo apt-get update -qq
+            if [ "$NEED_CHROME" -eq 1 ]; then
+              wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+              sudo apt-get install -y -qq --no-install-recommends ./google-chrome-stable_current_amd64.deb $MISSING_PKGS
+              rm -f google-chrome-stable_current_amd64.deb
+            else
+              sudo apt-get install -y -qq --no-install-recommends $MISSING_PKGS
+            fi
+          else
+            echo "Chrome & Xvfb dependencies already satisfied."
+          fi
+
+          # 等待并行任务完成
+          [ -n "$SB_PID" ] && wait "$SB_PID"
+          [ -n "$VENV_PID" ] && wait "$VENV_PID"
+
+          "$HOME/.local/bin/sing-box" version | head -n 1
+          google-chrome --version || google-chrome-stable --version
+
+      - name: Run Isolated Keepalive (Account #${{ matrix.slot }})
+        env:
+          ACCOUNT_SLOT: ${{ matrix.slot }}
+          TOTAL_SLOTS: ${{ needs.prepare.outputs.slot_count }}
+          REQUIRE_PROXY: ${{ github.event.inputs.require_proxy || 'true' }}
+          EXPLICIT_JITTER: ${{ github.event.inputs.jitter_max_seconds != '' && 'true' || 'false' }}
+          JITTER_MAX_SECONDS: ${{ github.event.inputs.jitter_max_seconds != '' && github.event.inputs.jitter_max_seconds || (github.event_name == 'schedule' && '60' || '0') }}
+          CURRENT_ACCOUNT: ${{ secrets[format('WISPBYTE_{0}', matrix.slot)] }}
+          CURRENT_PROXY: ${{ secrets[format('PROXY_{0}', matrix.slot)] }}
+          PROXIES: ${{ secrets.PROXIES }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: python scripts/main.py
+        run: "$HOME/.wisp-venv/bin/python" scripts/main.py
 
       - name: Upload Screenshots Artifacts
         if: always()
