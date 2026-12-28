@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 
 import os
+import re
 import sys
 import time
 import json
+import base64
+import random
 import shutil
+import socket
 import logging
 import tempfile
 import subprocess
 from pathlib import Path
 from datetime import datetime
-from urllib.parse import urlparse
-from typing import List, Tuple, Optional
+from dataclasses import dataclass, field
+from urllib.parse import urlparse, urlsplit, parse_qs, unquote
+from typing import Dict, Any, List, Optional
 
 import requests
 from seleniumbase import SB
@@ -20,11 +25,7 @@ from seleniumbase import SB
 LOGIN_URL = "https://wispbyte.com/client"
 DASHBOARD_URL = "https://wispbyte.com/client/dashboard"
 CONSOLE_URL_TEMPLATE = "https://wispbyte.com/client/servers/{identifier}/console"
-REWARD_VIDEO_URL = "https://wispbyte.com/client/reward-video"
 TURNSTILE_API_URL = "https://challenges.cloudflare.com/turnstile/v0/api.js"
-
-WARP_PROXY_PORT = 40000
-WARP_PROXY_URL = f"socks5://127.0.0.1:{WARP_PROXY_PORT}"
 
 MAX_LOGIN_ATTEMPTS = 3
 POLL_TIMEOUT_SECONDS = 150
@@ -45,26 +46,39 @@ for _noisy in ("seleniumbase", "selenium", "urllib3", "undetected_chromedriver")
     logging.getLogger(_noisy).setLevel(logging.ERROR)
 
 
-# ====================== 工具函数 ======================
+@dataclass
+class AccountTask:
+    slot: int
+    email: str
+    password: str
+    proxy_uris: List[str] = field(default_factory=list)
+
+
+# ====================== 基础工具 ======================
 def mask_email(email: str) -> str:
-    if '@' not in email:
+    if "@" not in email:
         return email[:1] + "***"
-    local, domain = email.split('@', 1)
+    local, domain = email.split("@", 1)
     masked_local = local[:1] + "***" if local else "***"
-    if '.' in domain:
-        parts = domain.split('.')
+    if "." in domain:
+        parts = domain.split(".")
         tld = parts[-1]
-        first_char = domain[0]
-        masked_domain = f"{first_char}***.{tld}"
+        masked_domain = f"{domain[0]}***.{tld}"
     else:
         masked_domain = domain[:1] + "***"
     return f"{masked_local}@{masked_domain}"
 
 
-def mask_server_id(identifier: str) -> str:
-    if not identifier:
+def mask_host(host: str) -> str:
+    if not host:
         return "***"
-    if len(identifier) <= 4:
+    if len(host) <= 6:
+        return host[:2] + "***"
+    return host[:3] + "***" + host[-3:]
+
+
+def mask_server_id(identifier: str) -> str:
+    if not identifier or len(identifier) <= 4:
         return "***"
     return identifier[:2] + "***" + identifier[-2:]
 
@@ -72,6 +86,42 @@ def mask_server_id(identifier: str) -> str:
 def log(msg: str, level: str = "INFO"):
     prefix = {"INFO": "[INFO]", "WARN": "[WARN]", "ERROR": "[ERROR]"}.get(level, "[INFO]")
     logger.info(f"{prefix} {msg}")
+
+
+def _b64decode_str(data: str) -> str:
+    s = data.strip().replace("\n", "").replace("\r", "")
+    s += "=" * (-len(s) % 4)
+    try:
+        return base64.urlsafe_b64decode(s.encode("utf-8")).decode("utf-8")
+    except Exception:
+        return base64.b64decode(s.encode("utf-8")).decode("utf-8")
+
+
+def _find_free_local_port(preferred: int = 10808) -> int:
+    for port in (preferred, 0):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", port))
+                return int(s.getsockname()[1])
+        except OSError:
+            continue
+    return 10808
+
+
+def _parse_bool_param(val: Optional[str]) -> bool:
+    if not val:
+        return False
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_int_prefix(val: Optional[str]) -> Optional[int]:
+    if not val:
+        return None
+    m = re.search(r"\d+", str(val))
+    if not m:
+        return None
+    num = int(m.group(0))
+    return num if num > 0 else None
 
 
 def is_ad_or_reward_url(url: str) -> bool:
@@ -91,7 +141,6 @@ def is_console_url(url: str, identifier: str) -> bool:
 
 
 def _can_use_xvfb() -> bool:
-    """检测当前 Linux 环境是否具备 Xvfb + PyAutoGUI/Tkinter GUI 点击条件"""
     if sys.platform != "linux":
         return False
     if not shutil.which("Xvfb"):
@@ -104,7 +153,6 @@ def _can_use_xvfb() -> bool:
 
 
 def ensure_driver_connected(sb) -> bool:
-    """确保 UC + Xvfb 模式下 chromedriver 处于连接存活状态，防止 Connection refused"""
     try:
         if hasattr(sb, "is_connected") and not sb.is_connected():
             sb.connect()
@@ -131,7 +179,6 @@ def ensure_driver_connected(sb) -> bool:
 
 
 def safe_get_current_url(sb) -> str:
-    """安全获取当前 URL（自动处理 UC 断连）"""
     ensure_driver_connected(sb)
     try:
         return sb.get_current_url()
@@ -144,7 +191,6 @@ def safe_get_current_url(sb) -> str:
 
 
 def safe_open(sb, url: str, reconnect_time: float = 2.5):
-    """在 UC + Xvfb 模式下安全导航到目标 URL，并强制重连 chromedriver"""
     try:
         sb.uc_open_with_reconnect(url, reconnect_time=reconnect_time)
     except Exception as e:
@@ -158,28 +204,17 @@ def safe_open(sb, url: str, reconnect_time: float = 2.5):
     ensure_driver_connected(sb)
 
 
-def get_current_ip(timeout: int = 4, use_proxy: bool = False) -> str:
-    """快速获取当前出口公网 IP（支持检测 WARP SOCKS5 代理出口）"""
-    if use_proxy:
-        for api in ("https://api.ipify.org", "https://icanhazip.com"):
-            try:
-                res = subprocess.run(
-                    ["curl", "-fsS", "--max-time", str(timeout), "-x", f"socks5h://127.0.0.1:{WARP_PROXY_PORT}", api],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=timeout + 2,
-                    check=False,
-                )
-                if res.returncode == 0 and res.stdout.strip():
-                    return res.stdout.strip()
-            except Exception:
-                continue
-        return ""
-
-    for api in ("https://api.ipify.org", "https://icanhazip.com", "https://ifconfig.me/ip"):
+def get_current_ip(timeout: int = 6, proxy_http_url: Optional[str] = None) -> str:
+    """获取当前出口公网 IP（支持走 sing-box 本地 HTTP 代理验证）"""
+    proxies = {"http": proxy_http_url, "https": proxy_http_url} if proxy_http_url else None
+    apis = (
+        "https://api.ipify.org",
+        "https://icanhazip.com",
+        "https://ifconfig.me/ip",
+    )
+    for api in apis:
         try:
-            resp = requests.get(api, timeout=timeout)
+            resp = requests.get(api, proxies=proxies, timeout=timeout)
             if resp.status_code == 200 and resp.text.strip():
                 return resp.text.strip()
         except Exception:
@@ -187,18 +222,17 @@ def get_current_ip(timeout: int = 4, use_proxy: bool = False) -> str:
     return ""
 
 
-def check_turnstile_via_proxy(timeout: int = 5) -> bool:
-    """通过 curl 检测 WARP SOCKS5 代理能否正常拉取 Turnstile 脚本"""
+def check_turnstile_via_proxy(proxy_http_url: str, timeout: int = 8) -> bool:
+    """验证代理节点能否正常拉取 Cloudflare Turnstile 脚本"""
+    proxies = {"http": proxy_http_url, "https": proxy_http_url}
     try:
-        res = subprocess.run(
-            ["curl", "-fsS", "--max-time", str(timeout), "-x", f"socks5h://127.0.0.1:{WARP_PROXY_PORT}", TURNSTILE_API_URL],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout + 2,
-            check=False,
+        resp = requests.get(
+            TURNSTILE_API_URL,
+            proxies=proxies,
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/135.0.0.0 Safari/537.36"},
+            timeout=timeout,
         )
-        return res.returncode == 0 and len(res.stdout) > 100
+        return resp.status_code == 200 and len(resp.text) > 100
     except Exception:
         return False
 
@@ -207,7 +241,7 @@ def send_tg_photo(token: str, chat_id: str, photo_path: str, caption: str):
     if not token or not chat_id:
         return
     if not photo_path or not os.path.exists(photo_path):
-        log(f"截图文件不存在: {photo_path}", "WARN")
+        send_tg_message(token, chat_id, caption)
         return
     url = f"https://api.telegram.org/bot{token}/sendPhoto"
     try:
@@ -221,79 +255,611 @@ def send_tg_photo(token: str, chat_id: str, photo_path: str, caption: str):
         resp.raise_for_status()
         log("Telegram 图片通知发送成功")
     except Exception as e:
-        log(f"Telegram 通知异常: {e}", "ERROR")
+        log(f"Telegram 图片通知异常: {e}", "ERROR")
 
 
-def _safe_warp_cmd(args: List[str], timeout: int = 10) -> bool:
-    """带超时与非交互保护的 warp-cli 调用"""
+def send_tg_message(token: str, chat_id: str, text: str):
+    if not token or not chat_id:
+        return
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
     try:
-        res = subprocess.run(
-            ["sudo", "warp-cli", "--accept-tos"] + args,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-            check=False
+        resp = requests.post(
+            url,
+            data={"chat_id": chat_id, "text": text},
+            timeout=20
         )
-        return res.returncode == 0
-    except subprocess.TimeoutExpired:
-        log(f"warp-cli {' '.join(args)} 超时 ({timeout}s)，跳过...", "WARN")
-        return False
+        resp.raise_for_status()
+        log("Telegram 文本通知发送成功")
     except Exception as e:
-        log(f"warp-cli {' '.join(args)} 异常: {e}", "WARN")
-        return False
+        log(f"Telegram 文本通知异常: {e}", "ERROR")
 
 
-def restart_warp_proxy(avoid_ip: str = "") -> Optional[str]:
-    """
-    以本地 SOCKS5 代理模式启动/重置 WARP（避免全局 TUN 网卡干扰 Chrome 加载 Turnstile）。
-    成功返回代理地址 'socks5://127.0.0.1:40000'，失败返回 None（回退直连）。
-    """
-    log("正在以 SOCKS5 代理模式重置 WARP...")
-    _safe_warp_cmd(["disconnect"], timeout=8)
-    time.sleep(0.4)
+# ====================== sing-box 多协议节点解析与管理 ======================
+def _build_transport(net: str, path: str, host: str, service_name: str) -> Optional[Dict[str, Any]]:
+    net = (net or "tcp").strip().lower()
+    if net in ("", "tcp", "raw", "none"):
+        return None
 
-    _safe_warp_cmd(["registration", "delete"], timeout=8)
-    time.sleep(0.4)
+    if net == "ws":
+        raw_path = path or "/"
+        max_ed = None
+        if "?ed=" in raw_path:
+            base_path, ed_part = raw_path.split("?ed=", 1)
+            raw_path = base_path or "/"
+            max_ed = _parse_int_prefix(ed_part)
+        t: Dict[str, Any] = {"type": "ws", "path": raw_path}
+        if host:
+            t["headers"] = {"Host": host}
+        if max_ed:
+            t["max_early_data"] = max_ed
+            t["early_data_header_name"] = "Sec-WebSocket-Protocol"
+        return t
 
-    if not _safe_warp_cmd(["registration", "new"], timeout=12):
-        log("注册新 WARP 节点失败，尝试重启 warp-svc 服务...", "WARN")
-        try:
-            subprocess.run(
-                ["sudo", "systemctl", "restart", "warp-svc"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=10,
-                check=False
-            )
-            time.sleep(2)
-            _safe_warp_cmd(["registration", "new"], timeout=12)
-        except Exception:
-            pass
+    if net == "grpc":
+        return {"type": "grpc", "service_name": service_name or path.lstrip("/") or ""}
 
-    _safe_warp_cmd(["mode", "proxy"], timeout=8)
-    _safe_warp_cmd(["proxy", "port", str(WARP_PROXY_PORT)], timeout=8)
-    time.sleep(0.3)
-    _safe_warp_cmd(["connect"], timeout=10)
+    if net in ("h2", "http"):
+        t = {"type": "http", "path": path or "/"}
+        if host:
+            t["host"] = [h.strip() for h in host.split(",") if h.strip()]
+        return t
 
-    new_ip = ""
-    for _ in range(6):
-        time.sleep(1.5)
-        ip = get_current_ip(timeout=4, use_proxy=True)
-        if ip:
-            new_ip = ip
-            if not avoid_ip or new_ip != avoid_ip:
-                break
+    if net == "httpupgrade":
+        t = {"type": "httpupgrade", "path": path or "/"}
+        if host:
+            t["host"] = host
+        return t
 
-    if new_ip and check_turnstile_via_proxy(timeout=5):
-        log(f"✅ WARP SOCKS5 代理就绪 ({WARP_PROXY_URL})，出口 IP: {new_ip}")
-        return WARP_PROXY_URL
-
-    log("WARP SOCKS5 代理不可用或无法连通 Turnstile，本次回退直连模式", "WARN")
-    _safe_warp_cmd(["disconnect"], timeout=8)
     return None
 
 
+def parse_proxy_uri_to_outbound(uri: str, tag: str = "proxy") -> Dict[str, Any]:
+    """
+    将主流代理分享链接或 sing-box outbound JSON 转换为 sing-box 1.12~1.14 兼容 outbound 配置。
+    支持: hy2/hysteria2, vless (含 Reality/Vision), vmess, trojan, ss, tuic, anytls, socks5, http/https, 原始 JSON。
+    """
+    raw = uri.strip()
+    if not raw:
+        raise ValueError("代理配置为空")
+
+    # 1. 原始 JSON（单个 outbound 或完整 sing-box 配置中的首个代理 outbound）
+    if raw.startswith("{"):
+        data = json.loads(raw)
+        if isinstance(data, dict) and "outbounds" in data and isinstance(data["outbounds"], list):
+            for ob in data["outbounds"]:
+                if isinstance(ob, dict) and ob.get("type") not in ("direct", "block", "dns", "selector", "urltest"):
+                    out = dict(ob)
+                    out["tag"] = tag
+                    return out
+            raise ValueError("JSON 配置中未找到有效代理 outbound")
+        if isinstance(data, dict) and data.get("type"):
+            out = dict(data)
+            out["tag"] = tag
+            return out
+        raise ValueError("无效的 sing-box JSON 代理对象")
+
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+
+    def q(key: str, default: str = "") -> str:
+        vals = qs.get(key)
+        if not vals:
+            for k, v in qs.items():
+                if k.lower() == key.lower() and v:
+                    return unquote(v[0]).strip()
+            return default
+        return unquote(vals[0]).strip()
+
+    # 2. Hysteria2: hy2:// / hysteria2://
+    if scheme in ("hy2", "hysteria2"):
+        server = parsed.hostname
+        if not server:
+            raise ValueError("Hysteria2 节点缺少服务器地址")
+        port = parsed.port or 443
+        if parsed.username is not None and parsed.password is not None:
+            password = f"{unquote(parsed.username)}:{unquote(parsed.password)}"
+        elif parsed.username is not None:
+            password = unquote(parsed.username)
+        else:
+            password = q("auth")
+
+        tls: Dict[str, Any] = {"enabled": True}
+        sni = q("sni") or q("peer")
+        if sni:
+            tls["server_name"] = sni
+        if _parse_bool_param(q("insecure") or q("allowInsecure") or q("skip-cert-verify")):
+            tls["insecure"] = True
+        alpn = q("alpn")
+        if alpn:
+            tls["alpn"] = [x.strip() for x in alpn.split(",") if x.strip()]
+
+        outbound: Dict[str, Any] = {
+            "type": "hysteria2",
+            "tag": tag,
+            "server": server,
+            "server_port": port,
+            "password": password,
+            "tls": tls,
+        }
+
+        obfs_type = q("obfs").lower()
+        if obfs_type and obfs_type != "none":
+            outbound["obfs"] = {
+                "type": obfs_type,
+                "password": q("obfs-password") or q("obfs_password"),
+            }
+
+        up_mbps = _parse_int_prefix(q("upmbps") or q("up"))
+        down_mbps = _parse_int_prefix(q("downmbps") or q("down"))
+        if up_mbps:
+            outbound["up_mbps"] = up_mbps
+        if down_mbps:
+            outbound["down_mbps"] = down_mbps
+        return outbound
+
+    # 3. VLESS: vless:// (支持 Reality / TLS / Vision / WS / gRPC / HTTPUpgrade)
+    if scheme == "vless":
+        server = parsed.hostname
+        if not server:
+            raise ValueError("VLESS 节点缺少服务器地址")
+        port = parsed.port or 443
+        uuid = unquote(parsed.username or "")
+        if not uuid:
+            raise ValueError("VLESS 节点缺少 UUID")
+
+        outbound = {
+            "type": "vless",
+            "tag": tag,
+            "server": server,
+            "server_port": port,
+            "uuid": uuid,
+            "packet_encoding": "xudp",
+        }
+        flow = q("flow")
+        if flow:
+            outbound["flow"] = flow
+
+        security = (q("security") or "none").lower()
+        if security in ("tls", "reality"):
+            tls = {"enabled": True}
+            sni = q("sni") or q("servername") or q("peer") or q("host")
+            if sni:
+                tls["server_name"] = sni
+            if _parse_bool_param(q("insecure") or q("allowInsecure")):
+                tls["insecure"] = True
+            alpn = q("alpn")
+            if alpn:
+                tls["alpn"] = [x.strip() for x in alpn.split(",") if x.strip()]
+            fp = q("fp") or q("fingerprint")
+            if security == "reality":
+                tls["utls"] = {"enabled": True, "fingerprint": fp or "chrome"}
+                tls["reality"] = {
+                    "enabled": True,
+                    "public_key": q("pbk") or q("publicKey"),
+                    "short_id": q("sid") or q("shortId"),
+                }
+            elif fp:
+                tls["utls"] = {"enabled": True, "fingerprint": fp}
+            outbound["tls"] = tls
+
+        transport = _build_transport(
+            q("type") or q("net") or "tcp",
+            q("path") or "/",
+            q("host"),
+            q("serviceName") or q("service_name"),
+        )
+        if transport:
+            outbound["transport"] = transport
+        return outbound
+
+    # 4. VMess: vmess://<base64-json>
+    if scheme == "vmess":
+        b64_part = raw[len("vmess://"):].split("#", 1)[0].strip()
+        cfg = json.loads(_b64decode_str(b64_part))
+        server = str(cfg.get("add", "")).strip()
+        port = int(cfg.get("port", 443))
+        uuid = str(cfg.get("id", "")).strip()
+        if not server or not uuid:
+            raise ValueError("VMess 节点缺少 add 或 id")
+
+        outbound = {
+            "type": "vmess",
+            "tag": tag,
+            "server": server,
+            "server_port": port,
+            "uuid": uuid,
+            "security": str(cfg.get("scy") or "auto"),
+            "alter_id": int(cfg.get("aid") or 0),
+        }
+
+        tls_flag = str(cfg.get("tls", "")).strip().lower()
+        if tls_flag in ("tls", "1", "true"):
+            tls = {"enabled": True}
+            sni = str(cfg.get("sni") or cfg.get("host") or "").strip()
+            if sni:
+                tls["server_name"] = sni
+            if _parse_bool_param(str(cfg.get("allowInsecure") or cfg.get("skip-cert-verify") or "")):
+                tls["insecure"] = True
+            alpn = str(cfg.get("alpn") or "").strip()
+            if alpn:
+                tls["alpn"] = [x.strip() for x in alpn.split(",") if x.strip()]
+            fp = str(cfg.get("fp") or "").strip()
+            if fp:
+                tls["utls"] = {"enabled": True, "fingerprint": fp}
+            outbound["tls"] = tls
+
+        transport = _build_transport(
+            str(cfg.get("net") or "tcp"),
+            str(cfg.get("path") or "/"),
+            str(cfg.get("host") or ""),
+            str(cfg.get("path") or ""),
+        )
+        if transport:
+            outbound["transport"] = transport
+        return outbound
+
+    # 5. Trojan: trojan://
+    if scheme == "trojan":
+        server = parsed.hostname
+        if not server:
+            raise ValueError("Trojan 节点缺少服务器地址")
+        port = parsed.port or 443
+        password = unquote(parsed.username or "")
+        outbound = {
+            "type": "trojan",
+            "tag": tag,
+            "server": server,
+            "server_port": port,
+            "password": password,
+        }
+
+        security = (q("security") or "tls").lower()
+        if security != "none":
+            tls = {"enabled": True}
+            sni = q("sni") or q("peer") or q("host")
+            if sni:
+                tls["server_name"] = sni
+            if _parse_bool_param(q("insecure") or q("allowInsecure")):
+                tls["insecure"] = True
+            alpn = q("alpn")
+            if alpn:
+                tls["alpn"] = [x.strip() for x in alpn.split(",") if x.strip()]
+            fp = q("fp") or q("fingerprint")
+            if security == "reality":
+                tls["utls"] = {"enabled": True, "fingerprint": fp or "chrome"}
+                tls["reality"] = {
+                    "enabled": True,
+                    "public_key": q("pbk") or q("publicKey"),
+                    "short_id": q("sid") or q("shortId"),
+                }
+            elif fp:
+                tls["utls"] = {"enabled": True, "fingerprint": fp}
+            outbound["tls"] = tls
+
+        transport = _build_transport(
+            q("type") or q("net") or "tcp",
+            q("path") or "/",
+            q("host"),
+            q("serviceName") or q("service_name"),
+        )
+        if transport:
+            outbound["transport"] = transport
+        return outbound
+
+    # 6. Shadowsocks: ss:// (SIP002 & Legacy Base64)
+    if scheme == "ss":
+        body = raw[len("ss://"):].split("#", 1)[0]
+        if "@" in body:
+            userinfo_raw, hostport_raw = body.rsplit("@", 1)
+            hostport_clean = hostport_raw.split("?", 1)[0].rstrip("/")
+            hp = urlsplit(f"ss://{hostport_clean}")
+            server = hp.hostname
+            port = hp.port
+            userinfo = unquote(userinfo_raw)
+            if ":" not in userinfo:
+                userinfo = _b64decode_str(userinfo)
+            method, password = userinfo.split(":", 1)
+        else:
+            decoded = _b64decode_str(body.split("?", 1)[0])
+            cred, hostport = decoded.rsplit("@", 1)
+            method, password = cred.split(":", 1)
+            hp = urlsplit(f"ss://{hostport}")
+            server = hp.hostname
+            port = hp.port
+
+        if not server or not port:
+            raise ValueError("Shadowsocks 节点缺少服务器地址或端口")
+        return {
+            "type": "shadowsocks",
+            "tag": tag,
+            "server": server,
+            "server_port": int(port),
+            "method": method,
+            "password": password,
+        }
+
+    # 7. TUIC v5: tuic://
+    if scheme == "tuic":
+        server = parsed.hostname
+        if not server:
+            raise ValueError("TUIC 节点缺少服务器地址")
+        port = parsed.port or 443
+        uuid = unquote(parsed.username or "")
+        password = unquote(parsed.password or "")
+
+        tls = {"enabled": True}
+        sni = q("sni")
+        if sni:
+            tls["server_name"] = sni
+        if _parse_bool_param(q("insecure") or q("allow_insecure") or q("allowInsecure")):
+            tls["insecure"] = True
+        alpn = q("alpn")
+        tls["alpn"] = [x.strip() for x in alpn.split(",") if x.strip()] if alpn else ["h3"]
+
+        return {
+            "type": "tuic",
+            "tag": tag,
+            "server": server,
+            "server_port": port,
+            "uuid": uuid,
+            "password": password,
+            "congestion_control": q("congestion_control") or "bbr",
+            "udp_relay_mode": q("udp_relay_mode") or "native",
+            "tls": tls,
+        }
+
+    # 8. AnyTLS: anytls://
+    if scheme == "anytls":
+        server = parsed.hostname
+        if not server:
+            raise ValueError("AnyTLS 节点缺少服务器地址")
+        port = parsed.port or 443
+        password = unquote(parsed.username or "")
+        tls = {"enabled": True}
+        sni = q("sni")
+        if sni:
+            tls["server_name"] = sni
+        if _parse_bool_param(q("insecure") or q("allowInsecure")):
+            tls["insecure"] = True
+        fp = q("fp") or q("fingerprint")
+        if fp:
+            tls["utls"] = {"enabled": True, "fingerprint": fp}
+        alpn = q("alpn")
+        if alpn:
+            tls["alpn"] = [x.strip() for x in alpn.split(",") if x.strip()]
+        return {
+            "type": "anytls",
+            "tag": tag,
+            "server": server,
+            "server_port": port,
+            "password": password,
+            "tls": tls,
+        }
+
+    # 9. SOCKS5 / HTTP / HTTPS
+    if scheme in ("socks5", "socks", "socks5h"):
+        if not parsed.hostname or not parsed.port:
+            raise ValueError("SOCKS5 代理缺少主机或端口")
+        outbound = {
+            "type": "socks",
+            "tag": tag,
+            "version": "5",
+            "server": parsed.hostname,
+            "server_port": int(parsed.port),
+        }
+        if parsed.username:
+            outbound["username"] = unquote(parsed.username)
+        if parsed.password:
+            outbound["password"] = unquote(parsed.password)
+        return outbound
+
+    if scheme in ("http", "https"):
+        if not parsed.hostname or not parsed.port:
+            raise ValueError("HTTP(S) 代理缺少主机或端口")
+        outbound = {
+            "type": "http",
+            "tag": tag,
+            "server": parsed.hostname,
+            "server_port": int(parsed.port),
+        }
+        if parsed.username:
+            outbound["username"] = unquote(parsed.username)
+        if parsed.password:
+            outbound["password"] = unquote(parsed.password)
+        if scheme == "https":
+            outbound["tls"] = {"enabled": True}
+        return outbound
+
+    raise ValueError(f"不支持的代理协议: {scheme}")
+
+
+class SingBoxManager:
+    """单账号独立 sing-box 进程管理器（1.12~1.14+ 语法兼容）"""
+
+    def __init__(self, slot: int):
+        self.slot = slot
+        self.port: int = _find_free_local_port(10800 + slot)
+        self.proc: Optional[subprocess.Popen] = None
+        self.config_path: Optional[str] = None
+        self.log_path: Optional[str] = None
+        self.protocol: str = ""
+        self.exit_ip: str = ""
+
+    @property
+    def http_proxy_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def chrome_proxy_arg(self) -> str:
+        # SeleniumBase 传 "127.0.0.1:PORT" 即走 HTTP CONNECT 代理，由 sing-box 远端解析 DNS
+        return f"127.0.0.1:{self.port}"
+
+    def start(self, proxy_uri: str, avoid_ip: str = "") -> bool:
+        self.stop()
+
+        sb_bin = shutil.which("sing-box")
+        if not sb_bin:
+            log("未检测到 sing-box 可执行文件，请检查安装步骤", "ERROR")
+            return False
+
+        try:
+            outbound = parse_proxy_uri_to_outbound(proxy_uri, tag="proxy")
+        except Exception as e:
+            log(f"代理节点解析失败: {e}", "ERROR")
+            return False
+
+        self.protocol = str(outbound.get("type", "unknown"))
+        masked_srv = mask_host(str(outbound.get("server", "")))
+        srv_port = outbound.get("server_port", "")
+        log(f"账号 {self.slot} 正在启动 sing-box 节点 [{self.protocol}] {masked_srv}:{srv_port} -> 127.0.0.1:{self.port}")
+
+        config = {
+            "log": {
+                "level": "warn",
+                "timestamp": True,
+            },
+            "dns": {
+                "servers": [
+                    {
+                        "type": "local",
+                        "tag": "local-dns",
+                    }
+                ],
+                "final": "local-dns",
+            },
+            "inbounds": [
+                {
+                    "type": "mixed",
+                    "tag": "mixed-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": self.port,
+                }
+            ],
+            "outbounds": [
+                outbound,
+                {
+                    "type": "direct",
+                    "tag": "direct",
+                },
+            ],
+            "route": {
+                "default_domain_resolver": "local-dns",
+                "final": "proxy",
+            },
+        }
+
+        fd, cfg_path = tempfile.mkstemp(prefix=f"sb_acc{self.slot}_", suffix=".json")
+        os.chmod(cfg_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(config, f, ensure_ascii=False, indent=2)
+        self.config_path = cfg_path
+
+        # 启动前先校验 sing-box 配置语法
+        chk = subprocess.run(
+            [sb_bin, "check", "-c", self.config_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if chk.returncode != 0:
+            err_msg = (chk.stderr or chk.stdout or "").strip()[:300]
+            log(f"sing-box 配置校验失败: {err_msg}", "ERROR")
+            self.stop()
+            return False
+
+        log_fd, log_path = tempfile.mkstemp(prefix=f"sb_log_acc{self.slot}_", suffix=".log")
+        os.close(log_fd)
+        self.log_path = log_path
+
+        log_fp = open(self.log_path, "w", encoding="utf-8")
+        try:
+            self.proc = subprocess.Popen(
+                [sb_bin, "run", "-c", self.config_path],
+                stdin=subprocess.DEVNULL,
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+            )
+        finally:
+            log_fp.close()
+
+        # 等待本地监听端口就绪
+        port_ready = False
+        for _ in range(30):
+            if self.proc.poll() is not None:
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=0.5):
+                    port_ready = True
+                    break
+            except OSError:
+                time.sleep(0.2)
+
+        if not port_ready:
+            self._dump_recent_log()
+            log("sing-box 本地端口启动超时或进程异常退出", "ERROR")
+            self.stop()
+            return False
+
+        # 检测代理出口 IP 与 Turnstile 连通性
+        exit_ip = get_current_ip(timeout=8, proxy_http_url=self.http_proxy_url)
+        if not exit_ip:
+            self._dump_recent_log()
+            log(f"节点 [{self.protocol}] 无法连通外网获取出口 IP", "WARN")
+            self.stop()
+            return False
+
+        if avoid_ip and exit_ip == avoid_ip:
+            log(f"节点出口 IP ({exit_ip}) 与 Runner 原生 IP 相同，代理未生效", "WARN")
+            self.stop()
+            return False
+
+        if not check_turnstile_via_proxy(self.http_proxy_url, timeout=10):
+            log(f"节点 [{self.protocol}] 出口 IP={exit_ip}，但无法连通 challenges.cloudflare.com", "WARN")
+            self.stop()
+            return False
+
+        self.exit_ip = exit_ip
+        log(f"✅ sing-box 代理就绪 [{self.protocol}] | 本地: 127.0.0.1:{self.port} | 出口 IP: {exit_ip} | Turnstile 连通正常")
+        return True
+
+    def _dump_recent_log(self):
+        if self.log_path and os.path.exists(self.log_path):
+            try:
+                with open(self.log_path, "r", encoding="utf-8", errors="ignore") as f:
+                    content = f.read().strip()
+                if content:
+                    tail = "\n".join(content.splitlines()[-8:])
+                    log(f"sing-box 日志片段:\n{tail}", "WARN")
+            except Exception:
+                pass
+
+    def stop(self):
+        if self.proc is not None:
+            try:
+                if self.proc.poll() is None:
+                    self.proc.terminate()
+                    try:
+                        self.proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+            except Exception:
+                pass
+            self.proc = None
+
+        for p in (self.config_path, self.log_path):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+        self.config_path = None
+        self.log_path = None
+
+
+# ====================== 截图与弹窗清理 ======================
 def take_screenshot(sb, account_index: int, suffix: str) -> str:
     timestamp = datetime.now().strftime("%H%M%S")
     filename = f"acc{account_index}-{suffix}-{timestamp}.png"
@@ -317,16 +883,8 @@ def take_screenshot(sb, account_index: int, suffix: str) -> str:
             return ""
 
 
-# ====================== 广告弹窗、宣传弹窗与停机通知遮罩清理 ======================
 def block_ads_modals(sb):
-    """
-    屏蔽干扰性弹窗，并自动点击关闭：
-    - Cookie 隐私遮罩 (#qc-cmp2-container)
-    - 新手引导 (Skip / 跳过)
-    - 活动宣传弹窗如 Fallen Star (Not now)
-    - 系统停机通知弹窗如 Server Stopped due to high CPU (Got it)
-    （严禁触碰 .wisp-start-captcha-modal 验证弹窗）
-    """
+    """屏蔽干扰性弹窗，自动关闭提示遮罩（严禁触碰 .wisp-start-captcha-modal）"""
     ensure_driver_connected(sb)
     css = """
     .wisp-offer-modal, .instagram-modal, .qc-cmp2-summary-section,
@@ -372,7 +930,6 @@ def block_ads_modals(sb):
 
 # ====================== Turnstile 处理 ======================
 def check_turnstile_solved(sb) -> bool:
-    """检查当前页面/弹窗中的 Turnstile 是否已完成（标准 WebDriver 模式）"""
     ensure_driver_connected(sb)
     try:
         return bool(sb.execute_script('''
@@ -389,27 +946,44 @@ def check_turnstile_solved(sb) -> bool:
         return False
 
 
-def _cdp_check_turnstile_solved(sb) -> bool:
-    """在 CDP Mode 下检查 Turnstile 是否已通过（不重连 chromedriver）"""
+def _cdp_get_turnstile_state(sb) -> Dict[str, Any]:
+    """在 CDP Mode 下检测 Turnstile 状态（是否通过 / iframe 是否加载 / 是否报错）"""
     try:
-        return bool(sb.cdp.evaluate('''
+        res = sb.cdp.evaluate('''
             (() => {
                 const inputs = document.querySelectorAll('input[name="cf-turnstile-response"]');
+                let solved = false;
                 for (const inp of inputs) {
-                    if (inp.value && inp.value.length > 20) return true;
+                    if (inp.value && inp.value.length > 20) {
+                        solved = true;
+                        break;
+                    }
                 }
                 const iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
-                if (iframe && iframe.getAttribute("data-state") === "solved") return true;
+                if (iframe && iframe.getAttribute("data-state") === "solved") solved = true;
                 const success = document.getElementById('success');
-                return !!(success && getComputedStyle(success).display !== 'none');
+                if (success && getComputedStyle(success).display !== 'none') solved = true;
+
+                const bodyText = (document.body ? document.body.innerText : '').toLowerCase();
+                const loadError = (
+                    bodyText.includes("human check couldn't load") ||
+                    bodyText.includes("turn off blockers for challenges.cloudflare.com")
+                );
+                const widgetPresent = !!(
+                    iframe ||
+                    document.querySelector('.cf-turnstile iframe, [data-sitekey] iframe')
+                );
+                return { solved, loadError, widgetPresent };
             })()
-        '''))
+        ''')
+        if isinstance(res, dict):
+            return res
     except Exception:
-        return False
+        pass
+    return {"solved": False, "loadError": False, "widgetPresent": False}
 
 
 def _cdp_center_turnstile(sb):
-    """在 CDP Mode 下将 Turnstile 区域滚至视口中央"""
     try:
         sb.cdp.evaluate('''
             (() => {
@@ -428,20 +1002,43 @@ def _cdp_center_turnstile(sb):
         pass
 
 
-def _cdp_wait_and_solve_turnstile(sb, timeout: int = 36) -> bool:
-    """在 CDP Mode 下处理登录页 Turnstile，点击后静默等待校验完成"""
-    log("等待 Turnstile 验证 (CDP Mode)...")
+def _cdp_wait_and_solve_turnstile(sb, timeout: int = 45) -> str:
+    """
+    在 CDP Mode 下处理登录页 Turnstile。
+    返回值: 'solved' | 'load_error' | 'timeout'
+    """
+    log("等待 Turnstile 验证组件渲染 (CDP Mode)...")
     _cdp_center_turnstile(sb)
-    time.sleep(2.5)
 
+    # 1. 先等待组件加载或自动通过（干净节点往往会自动静默通过）
+    wait_widget_start = time.time()
+    while time.time() - wait_widget_start < 12:
+        st = _cdp_get_turnstile_state(sb)
+        if st.get("solved"):
+            log("✅ Turnstile 自动静默验证成功 (CDP Mode)")
+            return "solved"
+        if st.get("loadError"):
+            log("⚠️ 页面提示 Turnstile 未能加载 (human check couldn't load)", "WARN")
+            return "load_error"
+        if st.get("widgetPresent"):
+            log("✅ Turnstile iframe 已加载")
+            time.sleep(2.5)
+            break
+        time.sleep(0.8)
+
+    # 2. 需要交互点击时再执行 GUI 点击
     start = time.time()
     max_clicks = 4
     clicks = 0
 
     while time.time() - start < timeout:
-        if _cdp_check_turnstile_solved(sb):
+        st = _cdp_get_turnstile_state(sb)
+        if st.get("solved"):
             log("✅ Turnstile 验证成功 (CDP Mode)")
-            return True
+            return "solved"
+        if st.get("loadError"):
+            log("⚠️ 检测到 Turnstile 加载失败提示", "WARN")
+            return "load_error"
 
         if clicks < max_clicks:
             _cdp_center_turnstile(sb)
@@ -456,21 +1053,19 @@ def _cdp_wait_and_solve_turnstile(sb, timeout: int = 36) -> bool:
                     sb.uc_gui_click_captcha()
             except Exception as e:
                 log(f"CDP 点击 Turnstile 异常: {e}", "WARN")
-            # 静默等待 5 秒让 Cloudflare 完成后台校验
-            time.sleep(5.0)
+            time.sleep(5.5)
         else:
             time.sleep(1.5)
 
-    if _cdp_check_turnstile_solved(sb):
+    if _cdp_get_turnstile_state(sb).get("solved"):
         log("✅ Turnstile 验证成功 (CDP Mode)")
-        return True
+        return "solved"
 
     log("⏰ Turnstile 验证超时 (CDP Mode)", "WARN")
-    return False
+    return "timeout"
 
 
 def _center_turnstile_widget(sb):
-    """将 Turnstile 容器滚动到视口中央并移出输入框焦点"""
     ensure_driver_connected(sb)
     try:
         sb.execute_script('''
@@ -493,7 +1088,6 @@ def _center_turnstile_widget(sb):
 
 
 def is_start_captcha_modal_visible(sb) -> bool:
-    """检查启动/重启时的 .wisp-start-captcha-modal 是否正处于显示状态"""
     ensure_driver_connected(sb)
     try:
         return bool(sb.execute_script('''
@@ -677,41 +1271,50 @@ def login(sb, email: str, password: str) -> bool:
     sb.activate_cdp_mode(LOGIN_URL)
     time.sleep(3.5)
 
-    try:
-        if "/dashboard" in sb.cdp.get_current_url():
-            log("✅ 当前会话已处于仪表盘")
-            sb.reconnect()
-            block_ads_modals(sb)
-            return True
-    except Exception:
-        pass
+    for page_try in range(1, 3):
+        try:
+            if "/dashboard" in sb.cdp.get_current_url():
+                log("✅ 当前会话已处于仪表盘")
+                sb.reconnect()
+                block_ads_modals(sb)
+                return True
+        except Exception:
+            pass
 
-    email_sel = _cdp_find_visible_selector(sb, EMAIL_SELECTORS, timeout=14.0)
-    if not email_sel:
-        log("首次加载未出现登录框，刷新一次...", "WARN")
-        sb.cdp.open(LOGIN_URL)
-        time.sleep(4.0)
-        email_sel = _cdp_find_visible_selector(sb, EMAIL_SELECTORS, timeout=10.0)
+        email_sel = _cdp_find_visible_selector(sb, EMAIL_SELECTORS, timeout=14.0)
+        if not email_sel:
+            log("首次加载未出现登录框，刷新一次...", "WARN")
+            sb.cdp.open(LOGIN_URL)
+            time.sleep(4.0)
+            email_sel = _cdp_find_visible_selector(sb, EMAIL_SELECTORS, timeout=10.0)
 
-    if not email_sel:
-        log("未找到邮箱输入框", "ERROR")
-        return False
+        if not email_sel:
+            log("未找到邮箱输入框", "ERROR")
+            return False
 
-    pwd_sel = _cdp_find_visible_selector(sb, PASSWORD_SELECTORS, timeout=6.0)
-    if not pwd_sel:
-        log("未找到密码输入框", "ERROR")
-        return False
+        pwd_sel = _cdp_find_visible_selector(sb, PASSWORD_SELECTORS, timeout=6.0)
+        if not pwd_sel:
+            log("未找到密码输入框", "ERROR")
+            return False
 
-    log(f"✅ 找到登录表单 (email={email_sel}, password={pwd_sel})")
-    sb.cdp.click(email_sel)
-    sb.cdp.type(email_sel, email)
-    time.sleep(0.3)
-    sb.cdp.click(pwd_sel)
-    sb.cdp.type(pwd_sel, password)
-    time.sleep(0.4)
+        log(f"✅ 找到登录表单 (email={email_sel}, password={pwd_sel})")
+        sb.cdp.click(email_sel)
+        sb.cdp.type(email_sel, email)
+        time.sleep(0.3)
+        sb.cdp.click(pwd_sel)
+        sb.cdp.type(pwd_sel, password)
+        time.sleep(0.5)
 
-    if not _cdp_wait_and_solve_turnstile(sb, timeout=36):
-        log("当前出口登录页 Turnstile 未通过", "WARN")
+        ts_status = _cdp_wait_and_solve_turnstile(sb, timeout=45)
+        if ts_status == "solved":
+            break
+        if ts_status == "load_error" and page_try == 1:
+            log("Turnstile 未加载，刷新登录页重试一次...", "WARN")
+            sb.cdp.open(LOGIN_URL)
+            time.sleep(4.0)
+            continue
+
+        log(f"当前出口登录页 Turnstile 未通过 (status={ts_status})", "WARN")
         return False
 
     log("提交登录...")
@@ -735,7 +1338,6 @@ def login(sb, email: str, password: str) -> bool:
         log("提交后未成功跳转到仪表盘", "WARN")
         return False
 
-    # 登录完成后重连 WebDriver，交回后续控制台操作
     sb.reconnect()
     ensure_driver_connected(sb)
     block_ads_modals(sb)
@@ -805,7 +1407,6 @@ def get_servers(sb) -> List[str]:
 
 
 def get_server_state(sb, identifier: str) -> Optional[str]:
-    """查询单台服务器当前的 current_state (running / starting / stopping / offline)"""
     ensure_driver_connected(sb)
     try:
         state = sb.execute_async_script(f'''
@@ -838,10 +1439,10 @@ def get_server_state(sb, identifier: str) -> Optional[str]:
 def _get_page_situation(sb, identifier: str = "") -> str:
     current_url = safe_get_current_url(sb)
     if not current_url:
-        return 'unknown'
+        return "unknown"
 
     if is_ad_or_reward_url(current_url):
-        return 'reward'
+        return "reward"
 
     try:
         info = sb.execute_script('''
@@ -868,9 +1469,9 @@ def _get_page_situation(sb, identifier: str = "") -> str:
         pass
 
     if identifier and is_console_url(current_url, identifier):
-        return 'console'
+        return "console"
 
-    return 'unknown'
+    return "unknown"
 
 
 def _dismiss_alert_if_present(sb) -> bool:
@@ -888,7 +1489,6 @@ def _dismiss_alert_if_present(sb) -> bool:
 
 
 def _accept_confirm_modals(sb) -> bool:
-    """确认页面内可能弹出的二次确认对话框（如强制终止 Kill 确认框）"""
     ensure_driver_connected(sb)
     try:
         clicked = sb.execute_script('''
@@ -972,12 +1572,12 @@ def _wait_for_reward_btn_ready(sb, timeout: int = 90) -> bool:
                 };
             ''')
 
-            if result and result.get('ready'):
+            if result and result.get("ready"):
                 log("✅ 广告已就绪，Watch ad 按钮可点击")
                 return True
             elif elapsed > 0 and elapsed % 12 == 0:
-                reason = result.get('reason', '?') if result else '?'
-                status_text = result.get('statusText', '') if result else ''
+                reason = result.get("reason", "?") if result else "?"
+                status_text = result.get("statusText", "") if result else ""
                 log(f"广告加载中... [{elapsed}s] reason={reason} status='{status_text[:60]}'")
 
         except Exception:
@@ -1056,9 +1656,9 @@ def _wait_for_ad_completion(sb, identifier: str, timeout: int = 300) -> bool:
                         text: st.textContent || ''
                     };
                 ''')
-                if status_info and status_info.get('visible'):
-                    text = status_info.get('text', '').lower()
-                    if any(kw in text for kw in ['starting', 'saving', 'returning', 'session', 'complete', 'redirect']):
+                if status_info and status_info.get("visible"):
+                    text = status_info.get("text", "").lower()
+                    if any(kw in text for kw in ["starting", "saving", "returning", "session", "complete", "redirect"]):
                         log(f"✅ 广告完成 [embedStatus='{text[:50]}']: {safe_id}")
                         for _ in range(20):
                             if is_console_url(safe_get_current_url(sb), identifier):
@@ -1071,7 +1671,7 @@ def _wait_for_ad_completion(sb, identifier: str, timeout: int = 300) -> bool:
 
             if not is_ad_or_reward_url(current_url) and elapsed > 8:
                 situation = _get_page_situation(sb, identifier)
-                if situation not in ('reward', 'adblocker', 'unknown'):
+                if situation not in ("reward", "adblocker", "unknown"):
                     log(f"✅ 广告完成 [页面已跳转到: {current_url[:80]}]: {safe_id}")
                     return True
 
@@ -1119,7 +1719,6 @@ def handle_post_power_gates(
     prev_state: Optional[str] = None,
     max_gate_wait: float = 6.0
 ) -> bool:
-    """快速检测点击 Start / Restart 后的前置关卡（激励广告页 / Alert / CF Turnstile 弹窗）"""
     safe_id = mask_server_id(identifier)
     start = time.time()
     entered_ad = False
@@ -1132,26 +1731,26 @@ def handle_post_power_gates(
 
         situation = _get_page_situation(sb, identifier)
 
-        if situation == 'reward':
+        if situation == "reward":
             entered_ad = True
             _execute_reward_ad_watch(sb, identifier)
             break
 
-        if situation == 'adblocker':
+        if situation == "adblocker":
             _handle_adblocker_page(sb)
             continue
 
-        if situation == 'captcha_modal':
+        if situation == "captcha_modal":
             log("检测到 CF Turnstile 验证弹窗，开始验证...")
             handle_restart_turnstile_modal(sb, wait_appear=1.0, timeout=75)
             block_ads_modals(sb)
             return True
 
         now = time.time()
-        if situation == 'console' and (now - start >= 1.5) and (now - last_state_check >= 1.5):
+        if situation == "console" and (now - start >= 1.5) and (now - last_state_check >= 1.5):
             last_state_check = now
             cur_state = get_server_state(sb, identifier)
-            if cur_state in ('starting', 'stopping') or (prev_state in ('offline', 'stopped') and cur_state == 'running'):
+            if cur_state in ("starting", "stopping") or (prev_state in ("offline", "stopped") and cur_state == "running"):
                 log(f"⚡ 服务器后端状态已响应 ({cur_state})，直接进入状态监控: {safe_id}")
                 block_ads_modals(sb)
                 return True
@@ -1179,7 +1778,6 @@ def handle_post_power_gates(
 
 # ====================== 控制台就绪与电源按钮操作 ======================
 def _wait_console_interactive(sb, timeout: float = 5.0):
-    """动态等待页面主体与按钮渲染完成"""
     start = time.time()
     while time.time() - start < timeout:
         ensure_driver_connected(sb)
@@ -1200,25 +1798,23 @@ def _wait_console_interactive(sb, timeout: float = 5.0):
 
 
 def try_click_power_button(sb, prefer_action: str = "any", identifier: str = "") -> bool:
-    """点击启动或重启按钮 (prefer_action: 'start' | 'restart' | 'any')"""
     ensure_driver_connected(sb)
     block_ads_modals(sb)
 
     start_candidates = [
-        ('button#start-btn', 'Start(#start-btn)'),
-        ('[data-action="start"]', 'Start(data-action)'),
+        ("button#start-btn", "Start(#start-btn)"),
+        ('[data-action="start"]', "Start(data-action)"),
     ]
     restart_candidates = [
-        ('button#restart-btn', 'Restart(#restart-btn)'),
-        ('[data-action="restart"]', 'Restart(data-action)'),
+        ("button#restart-btn", "Restart(#restart-btn)"),
+        ('[data-action="restart"]', "Restart(data-action)"),
     ]
 
-    if prefer_action == "restart":
-        ordered = restart_candidates + start_candidates
-    elif prefer_action == "start":
-        ordered = start_candidates + restart_candidates
-    else:
-        ordered = start_candidates + restart_candidates
+    ordered = (
+        restart_candidates + start_candidates
+        if prefer_action == "restart"
+        else start_candidates + restart_candidates
+    )
 
     for btn_sel, btn_name in ordered:
         try:
@@ -1314,9 +1910,8 @@ def try_click_power_button(sb, prefer_action: str = "any", identifier: str = "")
         if res and res.get("clicked"):
             log(f"✅ 已通过 DOM 匹配点击电源按钮: {res.get('target')}")
             return True
-        else:
-            all_btns = res.get("allButtons", []) if isinstance(res, dict) else []
-            log(f"当前页面可见可用按钮列表: {all_btns}", "INFO")
+        all_btns = res.get("allButtons", []) if isinstance(res, dict) else []
+        log(f"当前页面可见可用按钮列表: {all_btns}", "INFO")
     except Exception as e:
         log(f"查找电源按钮异常: {e}", "WARN")
 
@@ -1324,7 +1919,6 @@ def try_click_power_button(sb, prefer_action: str = "any", identifier: str = "")
 
 
 def try_click_kill_button(sb, identifier: str) -> bool:
-    """当容器卡在 stopping 时，主动发送强制终止 (Kill) 信号"""
     safe_id = mask_server_id(identifier)
     log(f"尝试对卡在 stopping 的服务器发送强制终止 (Kill) 信号: {safe_id}")
     ensure_driver_connected(sb)
@@ -1414,7 +2008,7 @@ def try_click_kill_button(sb, identifier: str) -> bool:
     return clicked_dom
 
 
-# ====================== 重启服务器（提速状态机） ======================
+# ====================== 重启服务器 ======================
 def restart_server(sb, identifier: str) -> bool:
     console_url = CONSOLE_URL_TEMPLATE.format(identifier=identifier)
     safe_id = mask_server_id(identifier)
@@ -1534,196 +2128,262 @@ def restart_server(sb, identifier: str) -> bool:
     return False
 
 
-# ====================== 账号处理 ======================
+# ====================== 独立单账号执行 ======================
+def _start_account_proxy(
+    mgr: SingBoxManager,
+    proxy_uris: List[str],
+    start_idx: int,
+    avoid_ip: str
+) -> bool:
+    """在账号专属节点列表中尝试启动可用节点（支持多备用节点轮换）"""
+    if not proxy_uris:
+        return False
+    total = len(proxy_uris)
+    for offset in range(total):
+        idx = (start_idx + offset) % total
+        if total > 1:
+            log(f"尝试账号 {mgr.slot} 专属节点 {idx + 1}/{total}...")
+        if mgr.start(proxy_uris[idx], avoid_ip=avoid_ip):
+            return True
+    return False
+
+
 def process_account(
-    idx: int,
-    email: str,
-    password: str,
+    task: AccountTask,
     tg_token: str,
     tg_chat: str,
-    initial_runner_ip: str = "",
-    initial_proxy: Optional[str] = None
-):
-    log(f"{'='*50}")
-    log(f"开始处理账号 {idx} | {mask_email(email)}")
-    log(f"{'='*50}")
+    require_proxy: bool,
+    runner_native_ip: str = ""
+) -> bool:
+    log(f"{'='*55}")
+    log(f"开始独立处理账号 #{task.slot} | {mask_email(task.email)} | 专属节点数: {len(task.proxy_uris)}")
+    log(f"{'='*55}")
+
+    if not task.proxy_uris:
+        if require_proxy:
+            msg = (
+                f"❌ 账号 #{task.slot} ({mask_email(task.email)}) 未配置专属代理节点 (PROXY_{task.slot})，"
+                f"为防直连触发风控已中止执行。"
+            )
+            log(msg, "ERROR")
+            send_tg_message(tg_token, tg_chat, f"{msg}\n\nWispbyte Auto Restart")
+            return False
+        log(f"账号 #{task.slot} 未配置代理且 REQUIRE_PROXY=false，将以直连模式运行", "WARN")
 
     use_xvfb = _can_use_xvfb()
     if use_xvfb:
         log("启用虚拟显示器 (Xvfb) GUI 模式")
 
+    sb_mgr = SingBoxManager(slot=task.slot)
     last_fail_shot = ""
-    proxy_url = initial_proxy
+    attempts = max(MAX_LOGIN_ATTEMPTS, len(task.proxy_uris)) if task.proxy_uris else MAX_LOGIN_ATTEMPTS
 
-    for attempt in range(1, MAX_LOGIN_ATTEMPTS + 1):
-        if attempt > 1:
-            log(f"🔄 账号 {idx} 第 {attempt}/{MAX_LOGIN_ATTEMPTS} 次登录重试，重新获取 WARP SOCKS5 代理...", "WARN")
-            proxy_url = restart_warp_proxy(avoid_ip=initial_runner_ip)
+    try:
+        for attempt in range(1, attempts + 1):
+            proxy_arg: Optional[str] = None
 
-        user_data_dir = tempfile.mkdtemp(prefix=f"wisp_usr_{idx}_try{attempt}_")
-        sb_kwargs = dict(
-            uc=True,
-            test=True,
-            locale="en",
-            user_data_dir=user_data_dir,
-            chromium_arg="--disable-quic",
-        )
-        if proxy_url:
-            sb_kwargs["proxy"] = proxy_url
-        if use_xvfb:
-            sb_kwargs["xvfb"] = True
-            sb_kwargs["xvfb_metrics"] = "1920,1080"
-        else:
-            sb_kwargs["headed"] = False
+            if task.proxy_uris:
+                if not _start_account_proxy(sb_mgr, task.proxy_uris, attempt - 1, avoid_ip=runner_native_ip):
+                    if require_proxy:
+                        err = (
+                            f"❌ 账号 #{task.slot} 专属 sing-box 代理节点全部不可用（或无法连通 Turnstile），"
+                            f"已拒绝回退直连以防风控。"
+                        )
+                        log(err, "ERROR")
+                        send_tg_message(
+                            tg_token,
+                            tg_chat,
+                            f"{err}\n账号: {mask_email(task.email)}\n\nWispbyte Auto Restart",
+                        )
+                        return False
+                    log("所有代理节点不可用，因 REQUIRE_PROXY=false 回退直连模式", "WARN")
+                else:
+                    proxy_arg = sb_mgr.chrome_proxy_arg
 
-        try:
-            with SB(**sb_kwargs) as sb:
-                if not login(sb, email, password):
-                    last_fail_shot = take_screenshot(sb, idx, f"login-fail-try{attempt}")
-                    if attempt < MAX_LOGIN_ATTEMPTS:
-                        continue
+            user_data_dir = tempfile.mkdtemp(prefix=f"wisp_acc{task.slot}_try{attempt}_")
+            sb_kwargs: Dict[str, Any] = dict(
+                uc=True,
+                test=True,
+                locale="en",
+                user_data_dir=user_data_dir,
+                chromium_arg="--disable-quic",
+            )
+            if proxy_arg:
+                sb_kwargs["proxy"] = proxy_arg
+            if use_xvfb:
+                sb_kwargs["xvfb"] = True
+                sb_kwargs["xvfb_metrics"] = "1920,1080"
+            else:
+                sb_kwargs["headed"] = False
+
+            try:
+                with SB(**sb_kwargs) as sb:
+                    if not login(sb, task.email, task.password):
+                        last_fail_shot = take_screenshot(sb, task.slot, f"login-fail-try{attempt}")
+                        if attempt < attempts:
+                            log(f"🔄 账号 #{task.slot} 第 {attempt}/{attempts} 次登录失败，准备重试...", "WARN")
+                            continue
+                        send_tg_photo(
+                            tg_token,
+                            tg_chat,
+                            last_fail_shot,
+                            (
+                                f"❌ 登录失败（已重试 {attempts} 次）\n"
+                                f"账号 #{task.slot}: {mask_email(task.email)}\n"
+                                f"代理协议: {sb_mgr.protocol or 'direct'}\n\n"
+                                f"Wispbyte Auto Restart"
+                            ),
+                        )
+                        return False
+
+                    servers = get_servers(sb)
+                    if not servers:
+                        screenshot = take_screenshot(sb, task.slot, "no-server")
+                        send_tg_photo(
+                            tg_token,
+                            tg_chat,
+                            screenshot,
+                            f"❌ 未找到服务器\n账号 #{task.slot}: {mask_email(task.email)}\n\nWispbyte Auto Restart",
+                        )
+                        return False
+
+                    all_ok = True
+                    for si, server_id in enumerate(servers, start=1):
+                        success = restart_server(sb, server_id)
+                        all_ok = all_ok and success
+                        suffix = f"done-{si}" if len(servers) > 1 else "done"
+                        screenshot = take_screenshot(sb, task.slot, suffix)
+                        status_icon = "✅" if success else "❌"
+                        status_text = "重启成功" if success else "重启失败"
+                        caption = (
+                            f"{status_icon} {status_text}\n\n"
+                            f"账号 #{task.slot}: {mask_email(task.email)}\n"
+                            f"服务器: {server_id}\n"
+                            f"出口协议: {sb_mgr.protocol or 'direct'}\n\n"
+                            f"Wispbyte Auto Restart"
+                        )
+                        send_tg_photo(tg_token, tg_chat, screenshot, caption)
+                    return all_ok
+
+            except Exception as e:
+                log(f"账号 #{task.slot} 第 {attempt} 次执行异常: {e}", "ERROR")
+                if attempt >= attempts:
                     send_tg_photo(
                         tg_token,
                         tg_chat,
                         last_fail_shot,
-                        f"❌ 登录失败（已重试 {MAX_LOGIN_ATTEMPTS} 次）\n账号: {mask_email(email)}\n\nWispbyte Auto Restart"
+                        (
+                            f"❌ 脚本异常\n"
+                            f"账号 #{task.slot}: {mask_email(task.email)}\n"
+                            f"信息: {str(e)[:200]}\n\n"
+                            f"Wispbyte Auto Restart"
+                        ),
                     )
-                    return
+                    return False
+            finally:
+                shutil.rmtree(user_data_dir, ignore_errors=True)
+                sb_mgr.stop()
+    finally:
+        sb_mgr.stop()
 
-                servers = get_servers(sb)
-                if not servers:
-                    screenshot = take_screenshot(sb, idx, "no-server")
-                    send_tg_photo(
-                        tg_token,
-                        tg_chat,
-                        screenshot,
-                        f"❌ 未找到服务器\n账号: {mask_email(email)}\n\nWispbyte Auto Restart"
-                    )
-                    return
-
-                for si, server_id in enumerate(servers, start=1):
-                    success = restart_server(sb, server_id)
-                    suffix = f"done-{si}" if len(servers) > 1 else "done"
-                    screenshot = take_screenshot(sb, idx, suffix)
-                    status_icon = "✅" if success else "❌"
-                    status_text = "重启成功" if success else "重启失败"
-                    caption = (
-                        f"{status_icon} {status_text}\n\n"
-                        f"账号: {mask_email(email)}\n"
-                        f"服务器: {server_id}\n\n"
-                        f"Wispbyte Auto Restart"
-                    )
-                    send_tg_photo(tg_token, tg_chat, screenshot, caption)
-                return
-
-        except Exception as e:
-            log(f"账号 {idx} 第 {attempt} 次执行异常: {e}", "ERROR")
-            if attempt >= MAX_LOGIN_ATTEMPTS:
-                send_tg_photo(
-                    tg_token,
-                    tg_chat,
-                    last_fail_shot,
-                    f"❌ 脚本异常\n账号: {mask_email(email)}\n信息: {str(e)[:200]}\n\nWispbyte Auto Restart"
-                )
-        finally:
-            shutil.rmtree(user_data_dir, ignore_errors=True)
+    return False
 
 
-# ====================== 账号加载 ======================
-def load_accounts() -> List[Tuple[str, str]]:
-    accounts = []
-    for i in range(1, 11):
-        raw = os.environ.get(f"WISPBYTE_{i}")
+# ====================== 账号与专属代理加载 ======================
+def _split_proxy_lines(raw: str) -> List[str]:
+    """解析单条或多行代理链接（支持整段 JSON 对象或换行分隔的多条 URI）"""
+    if not raw or not raw.strip():
+        return []
+    text = raw.strip()
+    if text.startswith("{"):
+        return [text]
+    return [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+def load_account_tasks() -> List[AccountTask]:
+    """
+    加载账号与对应的专属代理节点。
+    代理读取优先级（保证账号间相互隔离）：
+      1. 专属环境变量 PROXY_{slot}（支持多行作为该账号独立备用节点）
+      2. WISPBYTE_{slot} 第三段：邮箱-----密码-----代理链接
+      3. 公共池 PROXIES 的第 slot 行（1-based 精确一一对应，不越界共享）
+    """
+    pool_lines = _split_proxy_lines(os.environ.get("PROXIES", ""))
+    only_slot_raw = os.environ.get("ACCOUNT_SLOT", "").strip()
+    slots_to_scan = [int(only_slot_raw)] if only_slot_raw.isdigit() else list(range(1, 11))
+
+    tasks: List[AccountTask] = []
+    for slot in slots_to_scan:
+        raw = os.environ.get(f"WISPBYTE_{slot}", "").strip()
         if not raw:
             continue
         parts = raw.split("-----")
-        if len(parts) >= 2:
-            email = parts[0].strip()
-            password = "-----".join(parts[1:]).strip()
-            if email and password:
-                accounts.append((email, password))
-                log(f"加载账号 WISPBYTE_{i}: {mask_email(email)}")
-            else:
-                log(f"WISPBYTE_{i} 格式不正确（邮箱或密码为空）", "WARN")
-        else:
-            log(f"WISPBYTE_{i} 格式错误，期望 '邮箱-----密码'", "WARN")
-    return accounts
-
-
-def parse_target_emails(raw: str) -> List[str]:
-    if not raw or not raw.strip():
-        return []
-    seen = set()
-    result = []
-    for part in raw.split(","):
-        email = part.strip().lower()
-        if not email:
+        if len(parts) < 2:
+            log(f"WISPBYTE_{slot} 格式错误，期望 '邮箱-----密码'", "WARN")
             continue
-        if "@" not in email:
-            log(f"无效的邮箱格式: '{email}'，已跳过", "WARN")
+
+        email = parts[0].strip()
+        password = parts[1].strip()
+        inline_proxy = "-----".join(parts[2:]).strip() if len(parts) >= 3 else ""
+
+        if not email or not password:
+            log(f"WISPBYTE_{slot} 邮箱或密码为空，跳过", "WARN")
             continue
-        if email in seen:
-            log(f"重复邮箱: '{email}'，已跳过", "WARN")
-            continue
-        seen.add(email)
-        result.append(email)
-    return result
+
+        proxy_uris = _split_proxy_lines(os.environ.get(f"PROXY_{slot}", ""))
+        if not proxy_uris and inline_proxy:
+            proxy_uris = _split_proxy_lines(inline_proxy)
+        if not proxy_uris and 0 <= (slot - 1) < len(pool_lines):
+            proxy_uris = [pool_lines[slot - 1]]
+
+        tasks.append(AccountTask(slot=slot, email=email, password=password, proxy_uris=proxy_uris))
+        log(f"加载账号 WISPBYTE_{slot}: {mask_email(email)}（已绑定 {len(proxy_uris)} 个专属代理节点）")
+
+    return tasks
 
 
-# ====================== 入口 ======================
 def main():
     tg_token = os.environ.get("TG_BOT_TOKEN", "").strip()
     tg_chat = os.environ.get("TG_CHAT_ID", "").strip()
     if not tg_token or not tg_chat:
         log("缺少 TG_BOT_TOKEN 或 TG_CHAT_ID，通知功能将不可用", "WARN")
 
-    all_accounts = load_accounts()
-    if not all_accounts:
+    require_proxy = _parse_bool_param(os.environ.get("REQUIRE_PROXY", "true"))
+
+    # 定时任务下添加随机启动抖动，避免多个独立 Runner 在同一秒请求同一站点
+    jitter_max = _parse_int_prefix(os.environ.get("JITTER_MAX_SECONDS", "0")) or 0
+    if jitter_max > 0:
+        delay = random.randint(5, max(5, jitter_max))
+        log(f"防关联随机启动延迟: 等待 {delay} 秒...")
+        time.sleep(delay)
+
+    tasks = load_account_tasks()
+    if not tasks:
         log("未找到任何有效账号，请检查 Secrets 设置", "ERROR")
         sys.exit(1)
 
-    target_raw = os.environ.get("INPUT_ACCOUNTS", "").strip()
-    target_emails = parse_target_emails(target_raw)
+    runner_native_ip = get_current_ip(timeout=5)
+    if runner_native_ip:
+        log(f"Runner 原生 IP: {runner_native_ip}")
 
-    if target_emails:
-        all_email_map = {
-            email.lower(): (idx, email, password)
-            for idx, (email, password) in enumerate(all_accounts, start=1)
-        }
-        selected = []
-        for target in target_emails:
-            if target in all_email_map:
-                selected.append(all_email_map[target])
-            else:
-                log(f"邮箱 '{mask_email(target)}' 未在已配置账号中找到，已跳过", "WARN")
-        if not selected:
-            log("指定的邮箱全部无效，退出", "ERROR")
-            sys.exit(1)
-        log(f"指定运行账号: {[mask_email(e) for _, e, _ in selected]}")
-    else:
-        selected = [
-            (idx, email, password)
-            for idx, (email, password) in enumerate(all_accounts, start=1)
-        ]
-        log("未指定账号，运行全部账号")
-
-    initial_runner_ip = get_current_ip(timeout=4)
-    if initial_runner_ip:
-        log(f"Runner 初始原生 IP: {initial_runner_ip}")
-
-    for idx, email, password in selected:
-        proxy_url = restart_warp_proxy(avoid_ip=initial_runner_ip)
-        process_account(
-            idx,
-            email,
-            password,
-            tg_token,
-            tg_chat,
-            initial_runner_ip=initial_runner_ip,
-            initial_proxy=proxy_url
+    all_success = True
+    for task in tasks:
+        ok = process_account(
+            task=task,
+            tg_token=tg_token,
+            tg_chat=tg_chat,
+            require_proxy=require_proxy,
+            runner_native_ip=runner_native_ip,
         )
+        all_success = all_success and ok
 
-    log("所有账号处理完毕")
+    log("当前任务处理完毕")
+    if not all_success:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
