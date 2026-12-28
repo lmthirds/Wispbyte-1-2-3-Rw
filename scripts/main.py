@@ -30,11 +30,10 @@ CONSOLE_URL_TEMPLATE = "https://wispbyte.com/client/servers/{identifier}/console
 TURNSTILE_API_URL = "https://challenges.cloudflare.com/turnstile/v0/api.js"
 
 MAX_LOGIN_ATTEMPTS = 3
-POLL_TIMEOUT_SECONDS = 150
+POLL_TIMEOUT_SECONDS = 160
 POLL_INTERVAL_FAST_SECONDS = 1.2
 POLL_INTERVAL_SLOW_SECONDS = 2.5
-RESTART_RECLICK_SECONDS = 6.5
-RESTART_TRANSITION_GRACE_SECONDS = 16.0
+API_FETCH_TIMEOUT_MS = 7000
 
 # 按槽位确定性分配主流桌面分辨率（同一账号长期稳定，不同账号相互区分）
 SLOT_RESOLUTIONS: List[Tuple[int, int]] = [
@@ -242,7 +241,6 @@ def safe_open(sb, url: str, reconnect_time: float = 1.2):
 
 
 def get_current_ip(timeout: int = 4, proxy_http_url: Optional[str] = None) -> str:
-    """获取当前出口公网 IP（支持走 sing-box 本地 HTTP 代理验证）"""
     proxies = {"http": proxy_http_url, "https": proxy_http_url} if proxy_http_url else None
     apis = (
         "https://api.ipify.org",
@@ -260,7 +258,6 @@ def get_current_ip(timeout: int = 4, proxy_http_url: Optional[str] = None) -> st
 
 
 def get_proxy_geo_info(proxy_http_url: str, timeout: int = 3) -> Dict[str, str]:
-    """通过代理获取出口 IP 的 IANA 时区、国家代码与 IP（短超时防拖慢启动）"""
     proxies = {"http": proxy_http_url, "https": proxy_http_url}
     headers = {"User-Agent": "Mozilla/5.0"}
 
@@ -294,7 +291,6 @@ def get_proxy_geo_info(proxy_http_url: str, timeout: int = 3) -> Dict[str, str]:
 
 
 def check_turnstile_via_proxy(proxy_http_url: str, timeout: int = 7) -> bool:
-    """验证代理节点能否正常拉取 Cloudflare Turnstile 脚本"""
     proxies = {"http": proxy_http_url, "https": proxy_http_url}
     try:
         resp = requests.get(
@@ -358,7 +354,6 @@ def _spawn_tg_photo(token: str, chat_id: str, photo_path: str, caption: str) -> 
 
 
 def _sanitize_sensitive_env():
-    """在账号加载进内存后清理敏感环境变量，防止浏览器/代理子进程继承凭据"""
     keys_to_drop = {
         "CURRENT_ACCOUNT",
         "CURRENT_PROXY",
@@ -412,10 +407,6 @@ def _build_transport(net: str, path: str, host: str, service_name: str) -> Optio
 
 
 def parse_proxy_uri_to_outbound(uri: str, tag: str = "proxy") -> Dict[str, Any]:
-    """
-    将主流代理分享链接或 sing-box outbound JSON 转换为 sing-box 1.12~1.14+ 兼容 outbound 配置。
-    支持: hy2/hysteria2, vless (含 Reality/Vision), vmess, trojan, ss, tuic, anytls, socks5, http/https, 原始 JSON。
-    """
     raw = uri.strip()
     if not raw:
         raise ValueError("代理配置为空")
@@ -1086,7 +1077,6 @@ def check_turnstile_solved(sb) -> bool:
 
 
 def _cdp_get_turnstile_state(sb) -> Dict[str, Any]:
-    """在 CDP Mode 下检测 Turnstile 状态（是否通过 / iframe 是否加载 / 是否报错）"""
     try:
         res = sb.cdp.evaluate('''
             (() => {
@@ -1142,10 +1132,6 @@ def _cdp_center_turnstile(sb):
 
 
 def _cdp_wait_and_solve_turnstile(sb, timeout: int = 40) -> str:
-    """
-    在 CDP Mode 下处理登录页 Turnstile（高频主动轮询，通过即刻返回）。
-    返回值: 'solved' | 'load_error' | 'timeout'
-    """
     log("等待 Turnstile 验证组件渲染 (CDP Mode)...")
     _cdp_center_turnstile(sb)
 
@@ -1260,10 +1246,6 @@ def _is_modal_turnstile_rendered(sb) -> bool:
 
 
 def handle_restart_turnstile_modal(sb, wait_appear: float = 3.5, timeout: int = 75) -> Tuple[bool, bool]:
-    """
-    处理点击 Start/Restart 后弹出的 CF Turnstile 验证弹窗（主动轮询，无盲等）。
-    返回 (modal_appeared, verified_ok)
-    """
     start = time.time()
     modal_appeared = False
 
@@ -1364,7 +1346,6 @@ def handle_restart_turnstile_modal(sb, wait_appear: float = 3.5, timeout: int = 
 
 # ====================== 登录流程 (CDP Mode) ======================
 def _cdp_wait_login_or_dashboard(sb, email_selectors: List[str], timeout: float = 14.0) -> Tuple[str, Optional[str]]:
-    """统一轮询：检测是否已在仪表盘，或邮箱输入框已就绪"""
     start = time.time()
     while time.time() - start < timeout:
         try:
@@ -1443,7 +1424,6 @@ def _cdp_click_login_submit(sb, pwd_sel: str) -> bool:
 
 
 def _cdp_detect_fatal_login_error(sb) -> str:
-    """检测登录页是否出现账号密码错误/封禁类不可重试错误"""
     try:
         text = sb.cdp.evaluate('''
             (() => {
@@ -1481,10 +1461,6 @@ def _cdp_detect_fatal_login_error(sb) -> str:
 
 
 def login(sb, email: str, password: str) -> str:
-    """
-    登录 Wispbyte。
-    返回值: 'ok' | 'fatal_auth' | 'retryable'
-    """
     EMAIL_SELECTORS = [
         'input[type="email"]',
         'input#email',
@@ -1594,15 +1570,15 @@ def login(sb, email: str, password: str) -> str:
     return "ok"
 
 
-# ====================== 服务器 API 状态查询 ======================
-def get_servers(sb) -> List[str]:
+# ====================== 服务器 API 与 DOM 状态查询 ======================
+def get_servers(sb) -> List[Tuple[str, Optional[str]]]:
     log("通过 fetch 请求服务器列表...")
     ensure_driver_connected(sb)
     try:
         result = sb.execute_async_script('''
             var callback = arguments[arguments.length - 1];
             var ctrl = new AbortController();
-            var timer = setTimeout(function() { ctrl.abort(); }, 6000);
+            var timer = setTimeout(function() { ctrl.abort(); }, 10000);
             fetch('/client/api/servers/status', {
                 method: 'GET',
                 headers: { 'Accept': 'application/json' },
@@ -1611,7 +1587,12 @@ def get_servers(sb) -> List[str]:
             .then(function(res) { clearTimeout(timer); return res.json(); })
             .then(function(data) {
                 if (data && data.servers) {
-                    callback(data.servers.map(function(s) { return s.identifier; }));
+                    callback(data.servers.map(function(s) {
+                        return {
+                            id: s.identifier || '',
+                            state: s.current_state ? String(s.current_state).toLowerCase().trim() : null
+                        };
+                    }));
                 } else {
                     callback([]);
                 }
@@ -1619,11 +1600,16 @@ def get_servers(sb) -> List[str]:
             .catch(function() { clearTimeout(timer); callback([]); });
         ''')
         if result and isinstance(result, list):
-            ids = [str(i) for i in result if i]
-            if ids:
-                masked = [mask_server_id(i) for i in ids]
-                log(f"成功获取服务器列表，共 {len(ids)} 台: {masked}")
-                return ids
+            servers: List[Tuple[str, Optional[str]]] = []
+            for item in result:
+                if isinstance(item, dict) and item.get("id"):
+                    sid = str(item["id"])
+                    st = str(item["state"]).lower().strip() if item.get("state") else None
+                    servers.append((sid, st))
+            if servers:
+                summary = [f"{mask_server_id(sid)}({st or '?'})" for sid, st in servers]
+                log(f"成功获取服务器列表，共 {len(servers)} 台: {summary}")
+                return servers
     except Exception as e:
         log(f"fetch 请求失败: {e}", "ERROR")
 
@@ -1647,7 +1633,7 @@ def get_servers(sb) -> List[str]:
         if dom_ids:
             masked = [mask_server_id(i) for i in dom_ids]
             log(f"从 DOM 提取到服务器，共 {len(dom_ids)} 台: {masked}")
-            return list(dom_ids)
+            return [(str(i), None) for i in dom_ids]
     except Exception as e:
         log(f"DOM 提取失败: {e}", "WARN")
 
@@ -1655,14 +1641,72 @@ def get_servers(sb) -> List[str]:
     return []
 
 
-def get_server_state(sb, identifier: str) -> Optional[str]:
+def _get_console_dom_snapshot(sb) -> Dict[str, Any]:
+    """零网络阻塞读取控制台实时 DOM 状态徽章及电源按钮禁用状态"""
+    ensure_driver_connected(sb)
+    try:
+        info = sb.execute_script('''
+            var validMap = {
+                'running': 'running',
+                'online': 'running',
+                'offline': 'offline',
+                'stopped': 'offline',
+                'starting': 'starting',
+                'stopping': 'stopping',
+                'restarting': 'stopping'
+            };
+            var domState = null;
+            var badges = document.querySelectorAll(
+                '[id*="status" i], [class*="status" i], [id*="state" i], [class*="state" i], .badge'
+            );
+            for (var i = 0; i < badges.length; i++) {
+                var el = badges[i];
+                var st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden') continue;
+                var txt = (el.innerText || el.textContent || '').trim().toLowerCase();
+                if (!txt || txt.length > 24) continue;
+                var clean = txt.replace(/[^a-z]/g, '');
+                if (validMap[clean]) {
+                    domState = validMap[clean];
+                    break;
+                }
+            }
+
+            var startBtn = document.querySelector('button#start-btn, [data-action="start"]');
+            var restartBtn = document.querySelector('button#restart-btn, [data-action="restart"]');
+            var stopBtn = document.querySelector('button#stop-btn, [data-action="stop"]');
+
+            var startDisabled = !!(startBtn && startBtn.disabled);
+            var restartDisabled = !!(restartBtn && restartBtn.disabled);
+            var stopDisabled = !!(stopBtn && stopBtn.disabled);
+
+            if (!domState && (startBtn || restartBtn || stopBtn)) {
+                if (!startDisabled && restartDisabled && stopDisabled) domState = 'offline';
+                else if (startDisabled && (!restartDisabled || !stopDisabled)) domState = 'running';
+            }
+
+            return {
+                state: domState,
+                hasRestartBtn: !!restartBtn,
+                restartDisabled: restartDisabled,
+                startDisabled: startDisabled
+            };
+        ''')
+        if isinstance(info, dict):
+            return info
+    except Exception:
+        pass
+    return {"state": None, "hasRestartBtn": False, "restartDisabled": False, "startDisabled": False}
+
+
+def get_server_state_api(sb, identifier: str, timeout_ms: int = API_FETCH_TIMEOUT_MS) -> Optional[str]:
     ensure_driver_connected(sb)
     try:
         state = sb.execute_async_script(f'''
             var callback = arguments[arguments.length - 1];
             var serverId = {json.dumps(identifier)};
             var ctrl = new AbortController();
-            var timer = setTimeout(function() {{ ctrl.abort(); }}, 6000);
+            var timer = setTimeout(function() {{ ctrl.abort(); }}, {int(timeout_ms)});
             fetch('/client/api/servers/status', {{
                 method: 'GET',
                 headers: {{ 'Accept': 'application/json' }},
@@ -1682,6 +1726,17 @@ def get_server_state(sb, identifier: str) -> Optional[str]:
     except Exception as e:
         log(f"获取服务器状态异常: {e}", "WARN")
         return None
+
+
+def get_server_state(sb, identifier: str) -> Optional[str]:
+    api_state = get_server_state_api(sb, identifier)
+    if api_state:
+        return api_state
+    if is_console_url(safe_get_current_url(sb), identifier):
+        snap = _get_console_dom_snapshot(sb)
+        if snap.get("state"):
+            return str(snap["state"])
+    return None
 
 
 # ====================== 广告页面处理 ======================
@@ -1972,7 +2027,7 @@ def handle_post_power_gates(
     identifier: str,
     console_url: str,
     prev_state: Optional[str] = None,
-    max_gate_wait: float = 4.5
+    max_gate_wait: float = 4.0
 ) -> Dict[str, bool]:
     safe_id = mask_server_id(identifier)
     start = time.time()
@@ -1980,8 +2035,9 @@ def handle_post_power_gates(
         "entered_ad": False,
         "handled_captcha": False,
         "saw_transition": False,
+        "saw_api_busy": False,
     }
-    last_state_check = 0.0
+    checked_api = False
 
     while time.time() - start < max_gate_wait:
         if _dismiss_alert_if_present(sb):
@@ -2008,15 +2064,33 @@ def handle_post_power_gates(
             block_ads_modals(sb)
             return result
 
-        now = time.time()
-        if situation == "console" and (now - start >= 0.8) and (now - last_state_check >= 1.0):
-            last_state_check = now
-            cur_state = get_server_state(sb, identifier)
-            if cur_state in ("starting", "stopping") or (prev_state in ("offline", "stopped") and cur_state == "running"):
-                log(f"⚡ 服务器后端状态已响应 ({cur_state})，直接进入状态监控: {safe_id}")
+        # 高频无阻塞读取控制台 DOM：捕捉按钮变灰或瞬时 stopping/starting/offline
+        if situation == "console":
+            snap = _get_console_dom_snapshot(sb)
+            dom_st = snap.get("state")
+            if dom_st in ("stopping", "starting", "offline") or (
+                prev_state == "running" and snap.get("hasRestartBtn") and snap.get("restartDisabled")
+            ):
+                log(f"⚡ 控制台 DOM 已响应电源操作 (state={dom_st}, restartDisabled={snap.get('restartDisabled')}): {safe_id}")
                 result["saw_transition"] = True
                 block_ads_modals(sb)
                 return result
+
+            if not checked_api and (time.time() - start >= 1.2):
+                checked_api = True
+                cur_state = get_server_state_api(sb, identifier, timeout_ms=4000)
+                if cur_state in ("starting", "stopping", "offline") or (
+                    prev_state in ("offline", "stopped") and cur_state == "running"
+                ):
+                    log(f"⚡ 服务器后端状态已响应 ({cur_state})，直接进入状态监控: {safe_id}")
+                    result["saw_transition"] = True
+                    block_ads_modals(sb)
+                    return result
+                if cur_state is None:
+                    result["saw_api_busy"] = True
+                    log(f"⏳ 状态接口暂未响应（服务器正在处理重启/启动信号），进入状态监控: {safe_id}")
+                    block_ads_modals(sb)
+                    return result
 
         time.sleep(0.25)
 
@@ -2064,7 +2138,12 @@ def _wait_console_interactive(sb, timeout: float = 4.0):
         time.sleep(0.2)
 
 
-def try_click_power_button(sb, prefer_action: str = "any", identifier: str = "") -> bool:
+def try_click_power_button(
+    sb,
+    prefer_action: str = "restart",
+    identifier: str = "",
+    allow_fallback_other: bool = False,
+) -> bool:
     ensure_driver_connected(sb)
     block_ads_modals(sb)
 
@@ -2077,11 +2156,12 @@ def try_click_power_button(sb, prefer_action: str = "any", identifier: str = "")
         ('[data-action="restart"]', "Restart(data-action)"),
     ]
 
-    ordered = (
-        restart_candidates + start_candidates
-        if prefer_action == "restart"
-        else start_candidates + restart_candidates
-    )
+    if prefer_action == "restart":
+        ordered = restart_candidates + (start_candidates if allow_fallback_other else [])
+    elif prefer_action == "start":
+        ordered = start_candidates + (restart_candidates if allow_fallback_other else [])
+    else:
+        ordered = start_candidates + restart_candidates
 
     for btn_sel, btn_name in ordered:
         try:
@@ -2114,6 +2194,7 @@ def try_click_power_button(sb, prefer_action: str = "any", identifier: str = "")
     try:
         res = sb.execute_script(f'''
             var prefer = {json.dumps(prefer_action)};
+            var allowFallback = {json.dumps(allow_fallback_other)};
             var serverId = {json.dumps(identifier)};
 
             var scope = document;
@@ -2171,9 +2252,14 @@ def try_click_power_button(sb, prefer_action: str = "any", identifier: str = "")
                 else if (isStart) startMatches.push({{el: el, name: txt || title || id || 'start-btn'}});
             }}
 
-            var pool = (prefer === 'restart')
-                ? restartMatches.concat(startMatches)
-                : startMatches.concat(restartMatches);
+            var pool = [];
+            if (prefer === 'restart') {{
+                pool = allowFallback ? restartMatches.concat(startMatches) : restartMatches;
+            }} else if (prefer === 'start') {{
+                pool = allowFallback ? startMatches.concat(restartMatches) : startMatches;
+            }} else {{
+                pool = startMatches.concat(restartMatches);
+            }}
 
             if (pool.length > 0) {{
                 pool[0].el.click();
@@ -2282,12 +2368,24 @@ def try_click_kill_button(sb, identifier: str) -> bool:
     return clicked_dom
 
 
-# ====================== 重启服务器 ======================
-def restart_server(sb, identifier: str) -> bool:
+# ====================== 保活主逻辑（running->Restart / offline->Start） ======================
+def keepalive_server(
+    sb,
+    identifier: str,
+    dashboard_state: Optional[str] = None,
+    restart_if_running: bool = True,
+) -> Tuple[bool, str]:
+    """
+    自动检测服务器状态并执行保活：
+      - running 且 restart_if_running=True（默认）：点击 Restart 清理缓存并续期，等待恢复 running
+      - running 且 restart_if_running=False：跳过重启，直接返回成功
+      - offline / stopped：点击 Start 拉起，并处理广告/Turnstile 直到恢复 running
+      - starting / stopping：直接监控并按需 Kill 恢复，再拉起至 running
+    """
     console_url = CONSOLE_URL_TEMPLATE.format(identifier=identifier)
     safe_id = mask_server_id(identifier)
     log(f"{'─'*40}")
-    log(f"重启服务器: {safe_id}")
+    log(f"保活服务器: {safe_id} (restart_if_running={restart_if_running})")
     log(f"{'─'*40}")
 
     log(f"导航到控制台: {safe_id}")
@@ -2296,41 +2394,92 @@ def restart_server(sb, identifier: str) -> bool:
     block_ads_modals(sb)
 
     initial_state = get_server_state(sb, identifier)
+    if not initial_state:
+        time.sleep(1.0)
+        initial_state = get_server_state(sb, identifier) or dashboard_state
+
     log(f"服务器 {safe_id} 当前初始状态: {initial_state or '未知'}")
 
-    gate_info = {"entered_ad": False, "handled_captcha": False, "saw_transition": False}
+    if initial_state and "running" in initial_state and not restart_if_running:
+        log(f"✅ 服务器 {safe_id} 已处于 running 状态且未开启重启，保活检查通过")
+        return (True, "运行中（跳过重启）")
 
-    if initial_state not in ("stopping", "starting"):
-        prefer = "restart" if initial_state == "running" else "start"
-        clicked = try_click_power_button(sb, prefer_action=prefer, identifier=identifier)
+    gate_info = {
+        "entered_ad": False,
+        "handled_captcha": False,
+        "saw_transition": False,
+        "saw_api_busy": False,
+    }
+    triggered_action = "monitor"
+
+    if initial_state in ("stopping", "starting"):
+        log(f"服务器已处于过渡状态 ({initial_state})，直接进入状态监控与恢复流程")
+        gate_info["saw_transition"] = True
+    else:
+        if initial_state and "running" in initial_state:
+            prefer = "restart"
+            triggered_action = "restart"
+            allow_other = False
+            log(f"🔄 服务器运行中，执行 Restart 清理缓存并续期: {safe_id}")
+        elif initial_state in ("offline", "stopped"):
+            prefer = "start"
+            triggered_action = "start"
+            allow_other = False
+            log(f"⚡ 检测到服务器处于 {initial_state}，执行 Start 启动: {safe_id}")
+        else:
+            prefer = "start"
+            triggered_action = "start"
+            allow_other = True
+            log(f"ℹ️ 初始状态未知，优先尝试 Start/Restart 按钮: {safe_id}")
+
+        clicked = try_click_power_button(
+            sb,
+            prefer_action=prefer,
+            identifier=identifier,
+            allow_fallback_other=allow_other,
+        )
 
         if not clicked:
             time.sleep(1.0)
             block_ads_modals(sb)
-            clicked = try_click_power_button(sb, prefer_action=prefer, identifier=identifier)
+            clicked = try_click_power_button(
+                sb,
+                prefer_action=prefer,
+                identifier=identifier,
+                allow_fallback_other=allow_other,
+            )
 
         if not clicked:
-            log("控制台未找到可用按钮，返回仪表盘尝试点击对应服务器的快捷按钮...")
+            log(f"控制台未找到可用的 {prefer.upper()} 按钮，返回仪表盘尝试快捷按钮...")
             safe_open(sb, DASHBOARD_URL, reconnect_time=1.2)
             _wait_console_interactive(sb, timeout=3.5)
             block_ads_modals(sb)
-            clicked = try_click_power_button(sb, prefer_action=prefer, identifier=identifier)
+            clicked = try_click_power_button(
+                sb,
+                prefer_action=prefer,
+                identifier=identifier,
+                allow_fallback_other=allow_other,
+            )
 
         if not clicked:
-            log("未找到可用的 Start/Restart 按钮", "ERROR")
-            return False
+            log(f"未找到可用的 {prefer.upper()} 按钮", "ERROR")
+            return (False, f"未找到可用的 {prefer.upper()} 按钮")
 
-        gate_info = handle_post_power_gates(sb, identifier, console_url, prev_state=initial_state, max_gate_wait=4.5)
-    else:
-        log(f"服务器已处于过渡状态 ({initial_state})，直接进入状态监控与恢复流程")
-        gate_info["saw_transition"] = True
+        gate_info = handle_post_power_gates(
+            sb,
+            identifier,
+            console_url,
+            prev_state=initial_state,
+            max_gate_wait=4.0,
+        )
 
     confirmed_activity = (
-        (initial_state != "running")
+        (triggered_action != "restart")
         or gate_info["entered_ad"]
         or gate_info["handled_captcha"]
         or gate_info["saw_transition"]
     )
+    api_busy_polls = 1 if gate_info["saw_api_busy"] else 0
 
     log(f"开始轮询服务器状态（最长 {POLL_TIMEOUT_SECONDS} 秒）: {safe_id}")
     start_poll = time.time()
@@ -2341,44 +2490,82 @@ def restart_server(sb, identifier: str) -> bool:
     kill_attempts = 0
     offline_start_attempts = 0
     reclicked_running = False
+    consecutive_running_polls = 0
 
     while time.time() < deadline:
         elapsed_poll = time.time() - start_poll
         poll_sleep = POLL_INTERVAL_FAST_SECONDS if elapsed_poll < 25 else POLL_INTERVAL_SLOW_SECONDS
 
-        status = get_server_state(sb, identifier)
+        # 1. 在控制台页面优先读取无阻塞 DOM 信号（快速捕捉瞬时 stopping/starting/offline 与按钮变灰）
+        status: Optional[str] = None
+        if is_console_url(safe_get_current_url(sb), identifier):
+            snap = _get_console_dom_snapshot(sb)
+            dom_st = snap.get("state")
+            if triggered_action == "restart" and snap.get("hasRestartBtn") and snap.get("restartDisabled"):
+                if not confirmed_activity:
+                    log("⚡ 检测到 Restart 按钮进入禁用态，确认重启指令已下发")
+                confirmed_activity = True
+            if dom_st in ("stopping", "starting", "offline", "stopped"):
+                confirmed_activity = True
+                status = dom_st
 
-        if status and "running" in status:
-            if confirmed_activity:
-                log(f"✅ 服务器 {safe_id} 状态: {status}，重启/续期成功！（耗时 {elapsed_poll:.1f}s）")
-                return True
+        # 2. 若 DOM 未显示过渡态，则请求后端 API 权威确认
+        if status is None:
+            status = get_server_state_api(sb, identifier, timeout_ms=API_FETCH_TIMEOUT_MS)
 
-            if not reclicked_running and elapsed_poll >= RESTART_RECLICK_SECONDS:
+        if status is None:
+            api_busy_polls += 1
+            if triggered_action == "restart" and api_busy_polls >= 2 and not confirmed_activity:
+                log(f"⏳ 服务器重启中（状态接口连续第 {api_busy_polls} 次挂起，等待恢复 running）...")
+            else:
+                log(f"当前状态: 未知（接口等待第 {api_busy_polls} 次），{poll_sleep}s 后重试...")
+            time.sleep(poll_sleep)
+            continue
+
+        if "running" in status:
+            # 确认重启已生效的条件：观测到状态跃迁/按钮禁用/广告/验证，或经历过典型的后端重启接口挂起后恢复
+            if confirmed_activity or (triggered_action == "restart" and api_busy_polls >= 2):
+                if triggered_action == "restart":
+                    label = "重启成功（已清缓存续期）"
+                elif triggered_action == "start":
+                    label = "启动成功并恢复运行"
+                else:
+                    label = "已恢复运行"
+                log(f"✅ 服务器 {safe_id} 状态: {status}，{label}！（轮询耗时 {elapsed_poll:.1f}s）")
+                return (True, label)
+
+            # 仅当接口从未挂起且 DOM 从未变化、连续多次直接返回 running 时，才判断点击可能未触发
+            consecutive_running_polls += 1
+            if not reclicked_running and consecutive_running_polls >= 3:
                 reclicked_running = True
-                log("⚠️ 点击 Restart 后仍停留在 running，补点一次 Restart 确认...", "WARN")
+                log("⚠️ 点击 Restart 后连续 3 次即时返回 running 且无过渡信号，补点一次 Restart...", "WARN")
                 if not is_console_url(safe_get_current_url(sb), identifier):
                     safe_open(sb, console_url, reconnect_time=1.2)
                     _wait_console_interactive(sb, timeout=3.5)
                 block_ads_modals(sb)
-                if try_click_power_button(sb, prefer_action="restart", identifier=identifier):
+                if try_click_power_button(sb, prefer_action="restart", identifier=identifier, allow_fallback_other=False):
                     retry_gate = handle_post_power_gates(
-                        sb, identifier, console_url, prev_state="running", max_gate_wait=4.5
+                        sb, identifier, console_url, prev_state="running", max_gate_wait=4.0
                     )
                     if retry_gate["entered_ad"] or retry_gate["handled_captcha"] or retry_gate["saw_transition"]:
                         confirmed_activity = True
+                    if retry_gate["saw_api_busy"]:
+                        api_busy_polls += 1
                 continue
 
-            if elapsed_poll >= RESTART_TRANSITION_GRACE_SECONDS:
+            if consecutive_running_polls >= 7:
                 log(
-                    f"❌ 服务器 {safe_id} 在点击 Restart 后始终停留在 running，未检测到状态跃迁或广告/验证流程，判定重启未生效",
+                    f"❌ 服务器 {safe_id} 两次点击 Restart 后均即时停留在 running 且无任何状态变化，判定重启未生效",
                     "ERROR",
                 )
-                return False
+                return (False, "重启未检测到生效信号")
 
-            log(f"等待重启状态跃迁（当前仍为 running，已等待 {elapsed_poll:.1f}s）...")
+            log(f"等待重启状态跃迁（当前仍为 running，第 {consecutive_running_polls} 次检测）...")
             time.sleep(poll_sleep)
             continue
 
+        # 观测到非 running 真实状态
+        consecutive_running_polls = 0
         if status in ("stopping", "offline", "stopped", "starting"):
             confirmed_activity = True
 
@@ -2408,7 +2595,7 @@ def restart_server(sb, identifier: str) -> bool:
             stopping_since = None
             if offline_start_attempts < 2:
                 offline_start_attempts += 1
-                log(f"ℹ️ 服务器状态为 {status}，立即执行第 {offline_start_attempts} 次 Start 拉起...")
+                log(f"ℹ️ 服务器状态为 {status}，执行第 {offline_start_attempts} 次 Start 拉起...")
                 if not is_console_url(safe_get_current_url(sb), identifier):
                     safe_open(sb, console_url, reconnect_time=1.2)
                     _wait_console_interactive(sb, timeout=3.5)
@@ -2416,15 +2603,19 @@ def restart_server(sb, identifier: str) -> bool:
                     time.sleep(0.6)
                 block_ads_modals(sb)
 
-                started = try_click_power_button(sb, prefer_action="start", identifier=identifier)
+                started = try_click_power_button(
+                    sb, prefer_action="start", identifier=identifier, allow_fallback_other=False
+                )
                 if not started:
                     safe_open(sb, console_url, reconnect_time=1.2)
                     _wait_console_interactive(sb, timeout=3.5)
                     block_ads_modals(sb)
-                    started = try_click_power_button(sb, prefer_action="start", identifier=identifier)
+                    started = try_click_power_button(
+                        sb, prefer_action="start", identifier=identifier, allow_fallback_other=False
+                    )
 
                 if started:
-                    handle_post_power_gates(sb, identifier, console_url, prev_state="offline", max_gate_wait=4.5)
+                    handle_post_power_gates(sb, identifier, console_url, prev_state="offline", max_gate_wait=4.0)
                     deadline = max(deadline, time.time() + 60)
             else:
                 log(f"当前状态: {status}，{poll_sleep}s 后重试...")
@@ -2433,17 +2624,18 @@ def restart_server(sb, identifier: str) -> bool:
             stopping_since = None
             if status == "starting" and (deadline - time.time() < 20):
                 deadline = min(start_poll + POLL_TIMEOUT_SECONDS + 35, time.time() + 30)
-            log(f"当前状态: {status or '未知'}，{poll_sleep}s 后重试...")
+            log(f"当前状态: {status}，{poll_sleep}s 后重试...")
 
         time.sleep(poll_sleep)
 
     final_status = get_server_state(sb, identifier)
-    if final_status and "running" in final_status and confirmed_activity:
+    if final_status and "running" in final_status and (confirmed_activity or api_busy_polls >= 2):
+        label = "重启成功（已清缓存续期）" if triggered_action == "restart" else "启动成功并恢复运行"
         log(f"✅ 最终检查成功: {safe_id} 状态: {final_status}")
-        return True
+        return (True, label)
 
-    log(f"❌ 轮询超时或重启未生效，最终状态: {final_status or '未知'}", "ERROR")
-    return False
+    log(f"❌ 轮询超时，最终状态: {final_status or '未知'}", "ERROR")
+    return (False, f"轮询超时（最终状态: {final_status or '未知'}）")
 
 
 # ====================== 独立单账号执行 ======================
@@ -2454,7 +2646,6 @@ def _start_account_proxy(
     avoid_ip: str = "",
     avoid_ip_future: Optional[Future] = None,
 ) -> bool:
-    """在账号专属节点列表中尝试启动可用节点（支持多备用节点轮换）"""
     if not proxy_uris:
         return False
     total = len(proxy_uris)
@@ -2472,6 +2663,7 @@ def process_account(
     tg_token: str,
     tg_chat: str,
     require_proxy: bool,
+    restart_if_running: bool = True,
     native_ip_future: Optional[Future] = None,
 ) -> bool:
     account_start = time.time()
@@ -2479,7 +2671,7 @@ def process_account(
     log(f"{'='*55}")
     log(
         f"开始独立处理账号 #{task.slot} | {mask_email(task.email)} | "
-        f"专属节点数: {len(task.proxy_uris)} | 窗口指纹: {res_w}x{res_h}"
+        f"专属节点数: {len(task.proxy_uris)} | 窗口指纹: {res_w}x{res_h} | 运行中重启: {restart_if_running}"
     )
     log(f"{'='*55}")
 
@@ -2531,7 +2723,6 @@ def process_account(
                 else:
                     proxy_arg = sb_mgr.chrome_proxy_arg
 
-            # 将浏览器原生时区同步为代理出口 IP 所在时区
             if sb_mgr.timezone:
                 os.environ["TZ"] = sb_mgr.timezone
                 log(f"🕒 已同步浏览器时区至代理所在地: {sb_mgr.timezone}")
@@ -2608,13 +2799,17 @@ def process_account(
                         if sb_mgr.protocol
                         else "direct"
                     )
-                    for si, server_id in enumerate(servers, start=1):
-                        success = restart_server(sb, server_id)
+                    for si, (server_id, dash_state) in enumerate(servers, start=1):
+                        success, status_text = keepalive_server(
+                            sb,
+                            server_id,
+                            dashboard_state=dash_state,
+                            restart_if_running=restart_if_running,
+                        )
                         all_ok = all_ok and success
                         suffix = f"done-{si}" if len(servers) > 1 else "done"
                         screenshot = take_screenshot(sb, task.slot, suffix)
                         status_icon = "✅" if success else "❌"
-                        status_text = "重启成功" if success else "重启失败"
                         caption = (
                             f"{status_icon} {status_text}\n\n"
                             f"账号 #{task.slot}: {mask_email(task.email)}\n"
@@ -2750,6 +2945,7 @@ def main():
         log("缺少 TG_BOT_TOKEN 或 TG_CHAT_ID，通知功能将不可用", "WARN")
 
     require_proxy = _parse_bool_param(os.environ.get("REQUIRE_PROXY", "true"))
+    restart_if_running = _parse_bool_param(os.environ.get("RESTART_IF_RUNNING", "true"))
     total_slots = _parse_int_prefix(os.environ.get("TOTAL_SLOTS", "0")) or 0
     event_name = os.environ.get("EVENT_NAME", "").strip().lower()
     jitter_max = _resolve_jitter_max(
@@ -2781,6 +2977,7 @@ def main():
                 tg_token=tg_token,
                 tg_chat=tg_chat,
                 require_proxy=require_proxy,
+                restart_if_running=restart_if_running,
                 native_ip_future=native_ip_future,
             )
             all_success = all_success and ok
