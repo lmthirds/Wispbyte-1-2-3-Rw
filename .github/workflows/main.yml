@@ -18,7 +18,7 @@ on:
           - 'true'
           - 'false'
       jitter_max_seconds:
-        description: '防关联最大随机启动延迟秒数（留空则多账号定时默认60秒、单账号/手动默认0秒）'
+        description: '防关联最大随机启动延迟秒数（留空则多账号定时默认60秒、单账号或手动触发默认0秒）'
         required: false
         default: ''
 
@@ -195,7 +195,7 @@ jobs:
 
   # 阶段 2：每个账号在独立 Runner 中运行（复用缓存 + 按需补装，大幅压缩启动耗时）
   keepalive:
-    name: Account #${{ matrix.slot }}
+    name: "Account #${{ matrix.slot }}"
     needs: prepare
     if: needs.prepare.outputs.has_accounts == 'true'
     runs-on: ubuntu-24.04
@@ -231,7 +231,7 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-          # 1. 后台按需安装 sing-box（缓存命中则直接跳过）
+          # 1. 后台按需安装 sing-box（缓存命中则直接跳过，使用 python 解析 JSON 不依赖 jq）
           SB_PID=""
           if [ ! -x "$HOME/.local/bin/sing-box" ]; then
             (
@@ -239,9 +239,9 @@ jobs:
                 -H "Authorization: Bearer ${GH_TOKEN}" \
                 -H "Accept: application/vnd.github+json" \
                 https://api.github.com/repos/SagerNet/sing-box/releases/latest \
-                | jq -r '.assets[] | select(.name | test("linux-amd64\\.tar\\.gz$")) | .browser_download_url' \
-                | head -n 1 || true)
-              if [ -z "$SB_URL" ] || [ "$SB_URL" = "null" ]; then
+                | python3 -c "import sys, json; data = json.load(sys.stdin); urls = [a['browser_download_url'] for a in data.get('assets', []) if a.get('name', '').endswith('linux-amd64.tar.gz')]; print(urls[0] if urls else '')" \
+                2>/dev/null || true)
+              if [ -z "$SB_URL" ]; then
                 SB_URL="https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-amd64.tar.gz"
               fi
               echo "Downloading sing-box: $SB_URL"
@@ -266,7 +266,7 @@ jobs:
 
           # 3. 前台检测并仅补装缺失的系统依赖（ubuntu-24.04 通常已预装 Chrome）
           MISSING_PKGS=""
-          for pkg in xvfb xauth python3-tk scrot unzip curl jq ca-certificates; do
+          for pkg in xvfb xauth python3-tk scrot unzip curl ca-certificates; do
             dpkg -s "$pkg" >/dev/null 2>&1 || MISSING_PKGS="$MISSING_PKGS $pkg"
           done
 
@@ -288,26 +288,31 @@ jobs:
             echo "Chrome & Xvfb dependencies already satisfied."
           fi
 
-          # 等待并行任务完成
-          [ -n "$SB_PID" ] && wait "$SB_PID"
-          [ -n "$VENV_PID" ] && wait "$VENV_PID"
+          # 等待并行后台任务完成（if 写法避免 set -e 下空 PID 误退出）
+          if [ -n "$SB_PID" ]; then
+            wait "$SB_PID"
+          fi
+          if [ -n "$VENV_PID" ]; then
+            wait "$VENV_PID"
+          fi
 
           "$HOME/.local/bin/sing-box" version | head -n 1
           google-chrome --version || google-chrome-stable --version
 
-      - name: Run Isolated Keepalive (Account #${{ matrix.slot }})
+      - name: "Run Isolated Keepalive (Account #${{ matrix.slot }})"
         env:
           ACCOUNT_SLOT: ${{ matrix.slot }}
           TOTAL_SLOTS: ${{ needs.prepare.outputs.slot_count }}
+          EVENT_NAME: ${{ github.event_name }}
           REQUIRE_PROXY: ${{ github.event.inputs.require_proxy || 'true' }}
-          EXPLICIT_JITTER: ${{ github.event.inputs.jitter_max_seconds != '' && 'true' || 'false' }}
-          JITTER_MAX_SECONDS: ${{ github.event.inputs.jitter_max_seconds != '' && github.event.inputs.jitter_max_seconds || (github.event_name == 'schedule' && '60' || '0') }}
+          JITTER_MAX_SECONDS: ${{ github.event.inputs.jitter_max_seconds }}
           CURRENT_ACCOUNT: ${{ secrets[format('WISPBYTE_{0}', matrix.slot)] }}
           CURRENT_PROXY: ${{ secrets[format('PROXY_{0}', matrix.slot)] }}
           PROXIES: ${{ secrets.PROXIES }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: "$HOME/.wisp-venv/bin/python" scripts/main.py
+        run: |
+          "$HOME/.wisp-venv/bin/python" scripts/main.py
 
       - name: Upload Screenshots Artifacts
         if: always()
